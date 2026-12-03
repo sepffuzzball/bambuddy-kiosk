@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240" viewBox="0 0 320 240" role="img" aria-label="A1 printer job illustration">
+  <rect width="320" height="240" fill="#1a1c20"/>
+  <rect x="60" y="40" width="200" height="160" rx="12" fill="#2a2d33" stroke="#bd8a52" stroke-width="2"/>
+  <ellipse cx="160" cy="120" rx="70" ry="40" fill="#14161a" stroke="#3b4d57" stroke-width="2"/>
+  <ellipse cx="160" cy="120" rx="44" ry="24" fill="#14161a"/>
+  <g stroke="#bd8a52" stroke-width="2" fill="none" opacity="0.75">
+    <path d="M160 80v80M120 120h80"/>
+  </g>
+  <rect x="120" y="210" width="80" height="8" rx="4" fill="#bd8a52"/>
+  <circle cx="244" cy="216" r="5" fill="#3b4d57"/>
+  <text x="160" y="32" text-anchor="middle" font-family="monospace" font-size="16" fill="#e8e6e0">A1</text>
+</svg>

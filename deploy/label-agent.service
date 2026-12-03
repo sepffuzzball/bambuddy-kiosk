@@ -1,0 +1,62 @@
+# Bambuddy kiosk label agent
+#
+# Install:  cp deploy/label-agent.service /etc/systemd/system/bambuddy-label-agent.service
+#           cp deploy/label-agent.env.example /etc/bambuddy-label-agent.env
+#           chmod 600 /etc/bambuddy-label-agent.env
+#           chown root:root /etc/bambuddy-label-agent.env
+#           systemctl daemon-reload
+#           systemctl enable --now bambuddy-label-agent
+#
+# The service runs a single gunicorn worker with two threads. The agent itself
+# also serializes prints with an in-process lock, so gunicorn's thread pool can
+# never issue two concurrent prints.
+
+[Unit]
+Description=Bambuddy kiosk label agent (USB B1 printer)
+Documentation=file:/opt/bambuddy-kiosk/label_agent.py
+After=network.target
+
+[Service]
+Type=simple
+
+# Non-root user; the dialout group grants access to the USB serial device
+# (e.g. /dev/ttyACM0) without the pi user having to be root. Same account as the
+# kiosk app, but with dialout as a supplementary group.
+User=bambuddy
+Group=bambuddy
+SupplementaryGroups=dialout
+
+WorkingDirectory=/opt/bambuddy-kiosk
+Environment="PYTHONPATH=/opt/bambuddy-kiosk"
+
+# Comfortable default bind (127.0.0.1:9111). The EnvironmentFile below may
+# override GUNICORN_BIND, so the port is configurable without editing the unit.
+# systemd expands ${GUNICORN_BIND} into a single argument; values from
+# EnvironmentFile= take precedence over this Environment= default.
+Environment="GUNICORN_BIND=127.0.0.1:9111"
+
+# Secrets (LABEL_AGENT_TOKEN) and hardware paths (NIIMPRINT_PATH,
+# NIIMBOT_DEVICE) live here, separate from the unit file.
+EnvironmentFile=/etc/bambuddy-label-agent.env
+
+ExecStart=/opt/bambuddy-kiosk/.venv/bin/gunicorn \
+    --workers 1 \
+    --threads 2 \
+    --bind ${GUNICORN_BIND} \
+    --access-logfile - \
+    --error-logfile - \
+    label_agent:app
+
+Restart=on-failure
+RestartSec=5
+
+# Basic sandboxing: the app only reads its code from /opt and writes print
+# images to a private /tmp, so none of its file system needs to be writable.
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/bambuddy-kiosk
+
+[Install]
+WantedBy=multi-user.target

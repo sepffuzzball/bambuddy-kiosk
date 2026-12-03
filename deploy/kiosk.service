@@ -1,0 +1,28 @@
+[Unit]
+Description=BAMBUddy Kiosk web app (Flask/gunicorn)
+Documentation=file:/opt/bambuddy-kiosk/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+# Nonroot account that owns /opt/bambuddy-kiosk (same account as the label agent).
+User=bambuddy
+Group=bambuddy
+WorkingDirectory=/opt/bambuddy-kiosk
+EnvironmentFile=/etc/bambuddy-kiosk.env
+# Interface: app:app gunicorn --workers 1 --threads 4 --bind 127.0.0.1:8080
+# The listener is localhost-only by default (trusted LAN).
+ExecStart=/opt/bambuddy-kiosk/.venv/bin/gunicorn --workers 1 --threads 4 --bind 127.0.0.1:8080 app:app
+Restart=on-failure
+RestartSec=3
+
+# Hardening: the app only serves static files and reads the environment.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/bambuddy-kiosk
+
+[Install]
+WantedBy=multi-user.target

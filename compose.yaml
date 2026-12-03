@@ -1,0 +1,20 @@
+services:
+  app:
+    build: .
+    container_name: bambuddy-kiosk
+    env_file:
+      - .env
+    environment:
+      # BAMBUddy settings (exact names, do not rename)
+      BAMBUDDY_URL: ${BAMBUDDY_URL:-}
+      BAMBUDDY_API_KEY: ${BAMBUDDY_API_KEY:-}
+      LABEL_AGENT_URL: ${LABEL_AGENT_URL:-}
+      LABEL_AGENT_TOKEN: ${LABEL_AGENT_TOKEN:-}
+      # Demo defaults to off (0 = disabled)
+      KIOSK_DEMO: ${KIOSK_DEMO:-0}
+      # Optional comma-separated printer IDs
+      PRINTER_IDS: ${PRINTER_IDS:-}
+    ports:
+      # Publish on localhost only by default; change KIOSK_BIND to expose elsewhere
+      - "${KIOSK_BIND:-127.0.0.1:8080}:8080"
+    restart: unless-stopped

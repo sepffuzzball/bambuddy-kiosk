@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Print Workshop</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="brand" aria-hidden="true">
+        <span class="brand-mark"></span>
+        <span class="brand-name">Print Workshop</span>
+      </div>
+      <nav class="tabs" aria-label="Sections">
+        <button type="button" class="tab" data-view="machines" aria-current="page">Machines</button>
+        <button type="button" class="tab" data-view="inventory">Inventory</button>
+        <button type="button" class="tab" data-view="locations">Locations</button>
+      </nav>
+      <div class="topbar-right">
+        <div class="conn" id="conn">
+          <span class="conn-dot" aria-hidden="true"></span>
+          <span class="conn-text" role="status" aria-live="polite">Connecting&hellip;</span>
+          <span class="conn-age" aria-hidden="true"></span>
+        </div>
+        <button type="button" class="btn btn-primary btn-add" id="add-spool">
+          <span class="plus" aria-hidden="true"></span>Add spool
+        </button>
+      </div>
+    </header>
+
+    <main class="main" id="main">
+      <section class="view view-machines" id="view-machines" aria-label="Machines" aria-busy="true"></section>
+      <section class="view view-list" id="view-inventory" aria-label="Spool inventory" hidden>
+        <div class="list-head">
+          <h1 class="list-title">Spool inventory <span class="count" id="inv-count"></span></h1>
+          <label class="search">
+            <span class="sr-only">Search spools</span>
+            <input type="search" id="inv-search" placeholder="Search name, material, colour, bin" autocomplete="off" spellcheck="false">
+          </label>
+        </div>
+        <ul class="rows" id="inv-list" aria-label="Spools"></ul>
+      </section>
+      <section class="view view-list" id="view-locations" aria-label="Storage locations" hidden>
+        <div class="list-head">
+          <h1 class="list-title">Storage locations <span class="count" id="loc-count"></span></h1>
+          <p class="hint">Tap a bin to place spools in it, or reprint a worn bin label.</p>
+        </div>
+        <ul class="rows" id="loc-list" aria-label="Locations"></ul>
+      </section>
+    </main>
+  </div>
+
+  <div class="scrim" id="scrim" hidden>
+    <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+      <header class="sheet-head">
+        <h2 class="sheet-title" id="sheet-title" tabindex="-1"></h2>
+        <ol class="sheet-steps" id="sheet-steps" aria-label="Progress"></ol>
+        <button type="button" class="btn btn-ghost btn-icon sheet-close" id="sheet-close" aria-label="Close">
+          <span class="x" aria-hidden="true"></span>
+        </button>
+      </header>
+      <div class="sheet-body" id="sheet-body"></div>
+      <footer class="sheet-foot" id="sheet-foot"></footer>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+  <div class="scan-flash" id="scan-flash" aria-hidden="true"></div>
+</body>
+</html>

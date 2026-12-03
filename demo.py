@@ -1,0 +1,165 @@
+"""In-process demo backend for the kiosk.
+
+Used only when ``KIOSK_DEMO=1``.  It exposes the same interface the facade
+expects from the upstream ``bambuddy.Live`` (``state``, ``create_spool``,
+``assign``, ``thumbnail``) so the facade cannot tell it apart from the real
+backend.
+
+The fixtures (an ``H3C`` and an ``A1`` printer, a few spools and two storage
+locations) are local; printer job illustrations are the bundled SVG files in
+``web/``.  State lives on the instance, and since the facade holds one process
+-wide singleton, mutations persist for the lifetime of the process.  There is
+no automatic fallback to a real backend and no network access.
+"""
+
+from __future__ import annotations
+
+import os
+
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+
+def _slots(count: int):
+    return [{"slot": i, "spoolId": None, "name": None} for i in range(count)]
+
+
+def _seed_printers():
+    return [
+        {
+            "id": 1,
+            "name": "H3C Demo",
+            "model": "H3C",
+            "status": "printing",
+            "job": "Benchy.gcode.3mf",
+            "progress": 42,
+            # Frontend-facing thumbnail URL; app.py serves it via Live.thumbnail().
+            "thumbnail": "/api/printers/1/thumbnail",
+            # Internal file used by Live.thumbnail(); not consumed by the frontend.
+            "illustration": "demo-h3c.svg",
+            "ams": [
+                {"id": 0, "name": "AMS 1", "slots": _slots(4)},
+                {"id": 1, "name": "AMS 2", "slots": _slots(4)},
+            ],
+        },
+        {
+            "id": 2,
+            "name": "A1 Demo",
+            "model": "A1",
+            "status": "idle",
+            # Frontend-facing thumbnail URL; app.py serves it via Live.thumbnail().
+            "thumbnail": "/api/printers/2/thumbnail",
+            # Internal file used by Live.thumbnail(); not consumed by the frontend.
+            "illustration": "demo-a1.svg",
+            "ams": [
+                {"id": 0, "name": "AMS 1", "slots": _slots(4)},
+            ],
+        },
+    ]
+
+
+def _seed_spools():
+    return [
+        {"id": 1, "name": "PLA Basic - Black", "material": "PLA", "color": "Black", "weight": 1000, "location": None, "printer": None, "amsId": None, "slot": None},
+        {"id": 2, "name": "PETG - White", "material": "PETG", "color": "White", "weight": 1000, "location": None, "printer": None, "amsId": None, "slot": None},
+        {"id": 3, "name": "PLA Matte - Azure", "material": "PLA", "color": "Azure", "weight": 850, "location": 1, "printer": None, "amsId": None, "slot": None},
+    ]
+
+
+def _seed_locations():
+    return [
+        {"id": 1, "name": "Shelf-A1", "code": "SHELF-A1"},
+        {"id": 2, "name": "Drawer-B2", "code": "DRAWER-B2"},
+    ]
+
+
+class Live:
+    """Demo backend compatible with the facade's ``Live`` contract."""
+
+    def __init__(self, **kwargs):
+        self._printers = _seed_printers()
+        self._spools = _seed_spools()
+        self._locations = _seed_locations()
+        self._next_id = max((s["id"] for s in self._spools), default=0) + 1
+
+    def state(self):
+        return {
+            "printers": self._printers,
+            "spools": self._spools,
+            "locations": self._locations,
+        }
+
+    def create_spool(self, data):
+        spool = {
+            "id": self._next_id,
+            "name": data["name"],
+            "material": data["material"],
+            "color": data["color"],
+            "weight": data["weight"],
+            "location": None,
+            "printer": None,
+            "amsId": None,
+            "slot": None,
+        }
+        self._next_id += 1
+        self._spools.append(spool)
+        return spool["id"]
+
+    def _find_spool(self, spool_id):
+        for spool in self._spools:
+            if spool["id"] == spool_id:
+                return spool
+        return None
+
+    def _printer(self, printer_id):
+        for printer in self._printers:
+            if printer["id"] == printer_id:
+                return printer
+        return None
+
+    def _unassign(self, spool):
+        # Clear any prior placement, including the slot's back-reference.
+        for printer in self._printers:
+            for ams in printer["ams"]:
+                for slot in ams["slots"]:
+                    if slot["spoolId"] == spool["id"]:
+                        slot["spoolId"] = None
+                        slot["name"] = None
+        spool["location"] = None
+        spool["printer"] = None
+        spool["amsId"] = None
+        spool["slot"] = None
+
+    def assign(self, data):
+        spool = self._find_spool(data["spoolId"])
+        if spool is None:
+            raise ValueError("spool not found")
+        self._unassign(spool)
+
+        if "locationId" in data:
+            spool["location"] = data["locationId"]
+            return
+
+        printer = self._printer(data["printerId"])
+        if printer is None:
+            raise ValueError("printer not found")
+        ams_id = data["amsId"]
+        slot_index = data["slot"]
+        ams = next((a for a in printer["ams"] if a["id"] == ams_id), None)
+        if ams is None:
+            raise ValueError("ams not found")
+        slot = next((s for s in ams["slots"] if s["slot"] == slot_index), None)
+        if slot is None:
+            raise ValueError("slot not found")
+        slot["spoolId"] = spool["id"]
+        slot["name"] = spool["name"]
+        spool["printer"] = data["printerId"]
+        spool["amsId"] = ams_id
+        spool["slot"] = slot_index
+
+    def thumbnail(self, printer_id):
+        for printer in self._printers:
+            if printer["id"] == printer_id:
+                path = os.path.join(WEB_DIR, printer["illustration"])
+                with open(path, "rb") as handle:
+                    return handle.read(), "image/svg+xml"
+        raise KeyError(printer_id)

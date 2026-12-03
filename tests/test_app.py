@@ -1,0 +1,710 @@
+"""Tests for the bambuddy-kiosk Flask facade.
+
+Run from the repo root:
+
+    python -m unittest discover -s tests -p test_app.py
+
+The tests mock the upstream ``bambuddy`` backend via a FakeLive, exercise the
+in-process demo backend (``KIOSK_DEMO=1``) for mutation persistence, and cover
+scan parsing, idempotency, security (cross-origin, content-type, credential and
+token hygiene) and sanitised error paths.
+"""
+
+import json
+import os
+import sys
+import time
+import unittest
+from unittest import mock
+
+# Ensure the repo root is importable when discovery is started elsewhere.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import app as app_mod  # noqa: E402
+import demo  # noqa: E402
+
+
+class StubResponse:
+    def __init__(self, status):
+        self.status_code = status
+        self.ok = 200 <= status < 300
+        self.text = ""
+        self.content = b""
+
+
+class FakeLive:
+    """Minimal, fully local stand-in for ``bambuddy.Live``.
+
+    Deliberately lives in this module (module name ``test_app``) so the facade's
+    ``_is_demo()`` returns False for it.
+    """
+
+    def __init__(self):
+        def ams(aid):
+            return {"id": aid, "name": f"AMS {aid}", "slots": [{"slot": i, "spoolId": None, "name": None} for i in range(4)]}
+
+        def spool(sid, name):
+            return {"id": sid, "name": name, "material": "PLA", "color": "Red", "weight": 1000, "location": None, "printer": None, "amsId": None, "slot": None}
+
+        self.printers = [
+            {"id": 1, "name": "P1", "ams": [ams(0), ams(2)]},
+            {"id": 2, "name": "P2", "ams": [ams(3)]},
+            {"id": 3, "name": "P3", "ams": []},
+        ]
+        self.spools = [
+            spool(10, "Spool Ten"),
+            spool(7, "Spool Seven"),
+            spool(42, "Spool FortyTwo"),
+            spool(44, "Spool FortyFour"),
+        ]
+        self.locations = [
+            {"id": 5, "name": "Shelf-Five", "code": "SHELF-5"},
+            {"id": 9, "name": "Bin-Nine", "code": "BIN-9"},
+            {"id": 6, "name": "Loc-Six", "code": "LOC-6"},
+        ]
+        self._next = 100
+        self.create_calls = 0
+
+    def state(self):
+        return {"printers": self.printers, "spools": self.spools, "locations": self.locations}
+
+    def create_spool(self, data):
+        self.create_calls += 1
+        sid = self._next
+        self._next += 1
+        self.spools.append(
+            {"id": sid, "name": data["name"], "material": data["material"], "color": data["color"], "weight": data["weight"], "location": None, "printer": None, "amsId": None, "slot": None}
+        )
+        return sid
+
+    def assign(self, data):
+        for spool in self.spools:
+            if spool["id"] == data["spoolId"]:
+                spool["assignment"] = {k: v for k, v in data.items() if k != "spoolId"}
+                return
+        raise ValueError("spool not found")
+
+    def thumbnail(self, printer_id):
+        if printer_id == 1:
+            return b"FAKEIMAGE", "image/png"
+        raise KeyError(printer_id)
+
+
+class FacadeTestCase(unittest.TestCase):
+    def setUp(self):
+        self._saved_env = dict(os.environ)
+        self.addCleanup(self._restore_env)
+        os.environ.pop("KIOSK_DEMO", None)
+        os.environ["LABEL_AGENT_URL"] = "http://label.local"
+        os.environ["LABEL_AGENT_TOKEN"] = "tok-123"
+        os.environ.pop("LABEL_AGENT_TIMEOUT", None)
+        os.environ.pop("LABEL_AGENT_PRINT_LIMIT", None)
+        app_mod.reset_live()
+        app_mod._LIVE_INSTANCE = FakeLive()
+        app_mod._IDEMPOTENCY_CACHE.clear()
+        self.client = app_mod.app.test_client()
+
+    def _restore_env(self):
+        os.environ.clear()
+        os.environ.update(self._saved_env)
+
+    def _make_demo(self):
+        os.environ["KIOSK_DEMO"] = "1"
+        os.environ.pop("LABEL_AGENT_URL", None)
+        os.environ.pop("LABEL_AGENT_TOKEN", None)
+        app_mod.reset_live()
+        app_mod._LIVE_INSTANCE = demo.Live()
+        return app_mod._LIVE_INSTANCE
+
+    def _no_backend(self):
+        # Force the facade to attempt importing the real bambuddy module.
+        sys.modules.pop("bambuddy", None)
+        app_mod.reset_live()
+        app_mod._LIVE_INSTANCE = None
+
+    def _post_json(self, path, payload, headers=None):
+        h = {"Content-Type": "application/json"}
+        if headers:
+            h.update(headers)
+        return self.client.post(path, data=json.dumps(payload), headers=h)
+
+
+# --------------------------------------------------------------------------- #
+# Static app                                                                  #
+# --------------------------------------------------------------------------- #
+
+
+class StaticTest(FacadeTestCase):
+    def test_index_served(self):
+        resp = self.client.get("/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("text/html", resp.content_type)
+        resp.close()
+
+    def test_assets_served(self):
+        for path in ("/app.js", "/scan.js", "/style.css", "/demo-h3c.svg", "/demo-a1.svg"):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200, path)
+            self.assertTrue(len(resp.data) > 0, path)
+            resp.close()
+
+
+# --------------------------------------------------------------------------- #
+# Health                                                                       #
+# --------------------------------------------------------------------------- #
+
+
+class HealthTest(FacadeTestCase):
+    def test_health_ok_no_secrets_or_urls(self):
+        resp = self.client.get("/health")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"ok": True})
+        body = resp.get_data(as_text=True)
+        self.assertNotIn("tok-123", body)
+        self.assertNotIn("label.local", body)
+        self.assertNotIn("bambuddy", body)
+        resp.close()
+
+    def test_health_works_with_demo_backend(self):
+        self._make_demo()
+        resp = self.client.get("/health")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"ok": True})
+        resp.close()
+
+
+# --------------------------------------------------------------------------- #
+# State                                                                       #
+# --------------------------------------------------------------------------- #
+
+
+class StateTest(FacadeTestCase):
+    def test_state_demo_false_for_real_backend(self):
+        resp = self.client.get("/api/state")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIn("printers", data)
+        self.assertIn("spools", data)
+        self.assertIn("locations", data)
+        self.assertIs(data["demo"], False)
+
+    def test_state_demo_true_with_demo_backend(self):
+        self._make_demo()
+        resp = self.client.get("/api/state")
+        self.assertEqual(resp.status_code, 200)
+        self.assertIs(resp.get_json()["demo"], True)
+        names = [p["name"] for p in resp.get_json()["printers"]]
+        self.assertIn("H3C Demo", names)
+        self.assertIn("A1 Demo", names)
+
+    def test_no_auto_fallback_when_backend_unavailable(self):
+        # Without KIOSK_DEMO the facade must use the real bambuddy backend (no
+        # silent fallback to demo); an unreachable/misconfigured backend yields
+        # a sanitised 500 rather than demo data.
+        self._no_backend()
+        resp = self.client.get("/api/state")
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.get_json()["error"], "backend error")
+
+
+# --------------------------------------------------------------------------- #
+# Create spool                                                                #
+# --------------------------------------------------------------------------- #
+
+
+class CreateSpoolTest(FacadeTestCase):
+    def test_create_spool_ok(self):
+        resp = self._post_json("/api/spools", {"name": "ABS - Blue", "material": "ABS", "color": "Blue", "weight": 500})
+        self.assertEqual(resp.status_code, 201)
+        self.assertIsInstance(resp.get_json()["id"], int)
+        self.assertGreater(resp.get_json()["id"], 0)
+
+    def test_rejects_non_json_content_type(self):
+        resp = self.client.post("/api/spools", data=json.dumps({"name": "x", "material": "m", "color": "c", "weight": 1}), content_type="text/plain")
+        self.assertEqual(resp.status_code, 415)
+        self.assertIn("error", resp.get_json())
+
+    def test_rejects_extra_fields(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1, "bogus": 2})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_rejects_missing_field(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_rejects_empty_name(self):
+        resp = self._post_json("/api/spools", {"name": "   ", "material": "m", "color": "c", "weight": 1})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_rejects_bad_weight(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 0})
+        self.assertEqual(resp.status_code, 400)
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": "heavy"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_weight_requires_positive_whole_grams(self):
+        url = "/api/spools"
+        base = {"name": "x", "material": "m", "color": "c"}
+        ok = {"weight": 1}
+        # accepted: integral float and a reasonably large value
+        resp = self._post_json(url, {**base, "weight": 1.0})
+        self.assertEqual(resp.status_code, 201)
+        resp = self._post_json(url, {**base, "weight": 100})
+        self.assertEqual(resp.status_code, 201)
+        # rejected: fractional, zero, negative, bool, NaN, inf, out-of-range, huge
+        for bad in (0.5, 1.5, 0, -5, True, float("nan"), float("inf"), 100001, 1e300):
+            with self.subTest(weight=bad):
+                resp = self._post_json(url, {**base, "weight": bad})
+                self.assertEqual(resp.status_code, 400, f"weight {bad!r}")
+
+    def test_rejects_name_too_long(self):
+        resp = self._post_json("/api/spools", {"name": "a" * 201, "material": "m", "color": "c", "weight": 1})
+        self.assertEqual(resp.status_code, 400)
+
+
+# --------------------------------------------------------------------------- #
+# Assign                                                                      #
+# --------------------------------------------------------------------------- #
+
+
+class AssignTest(FacadeTestCase):
+    def test_assign_to_location(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "locationId": 5})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["ok"], True)
+        self.assertEqual(app_mod._LIVE_INSTANCE.spools[0]["assignment"], {"locationId": 5})
+
+    def test_assign_to_printer_slot(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 0, "slot": 2})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(app_mod._LIVE_INSTANCE.spools[0]["assignment"], {"printerId": 1, "amsId": 0, "slot": 2})
+
+    def test_rejects_both_shapes(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "locationId": 5, "printerId": 1, "amsId": 0, "slot": 0})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_rejects_neither_shape(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_rejects_partial_printer_shape(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 0})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_rejects_unknown_spool(self):
+        resp = self._post_json("/api/assign", {"spoolId": 999, "locationId": 5})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_rejects_unknown_location(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "locationId": 999})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_rejects_unknown_printer(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 999, "amsId": 0, "slot": 0})
+        self.assertEqual(resp.status_code, 404)
+
+    def test_rejects_float_spool_id(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10.5, "locationId": 5})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_rejects_extra_field(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "locationId": 5, "extra": 1})
+        self.assertEqual(resp.status_code, 400)
+
+
+# --------------------------------------------------------------------------- #
+# Thumbnails                                                                  #
+# --------------------------------------------------------------------------- #
+
+
+class ThumbnailTest(FacadeTestCase):
+    def test_thumbnail_real(self):
+        resp = self.client.get("/api/printers/1/thumbnail")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.data, b"FAKEIMAGE")
+        self.assertEqual(resp.mimetype, "image/png")
+
+    def test_thumbnail_unknown(self):
+        resp = self.client.get("/api/printers/999/thumbnail")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_demo_thumbnail_svg(self):
+        self._make_demo()
+        resp = self.client.get("/api/printers/1/thumbnail")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.mimetype, "image/svg+xml")
+        self.assertIn(b"<svg", resp.data)
+
+
+# --------------------------------------------------------------------------- #
+# Idempotency for create spool                                                 #
+# --------------------------------------------------------------------------- #
+
+
+class IdempotencyTest(FacadeTestCase):
+    def test_duplicate_create_sends_one_upstream_mutation(self):
+        body = {"name": "TPU - Black", "material": "TPU", "color": "Black", "weight": 600}
+        headers = {"Idempotency-Key": "dup-key"}
+        first = self._post_json("/api/spools", body, headers)
+        second = self._post_json("/api/spools", body, headers)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(first.get_json()["id"], second.get_json()["id"])
+        self.assertEqual(app_mod._LIVE_INSTANCE.create_calls, 1)
+
+    def test_same_key_different_payload_rejected(self):
+        headers = {"Idempotency-Key": "mix-key"}
+        self.assertEqual(self._post_json("/api/spools", {"name": "a", "material": "m", "color": "c", "weight": 1}, headers).status_code, 201)
+        resp = self._post_json("/api/spools", {"name": "b", "material": "m", "color": "c", "weight": 1}, headers)
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("error", resp.get_json())
+
+    def test_ambiguous_pending_attempt_rejected(self):
+        key = "pending-key"
+        payload = {"name": "n", "material": "m", "color": "c", "weight": 1}
+        req_hash = app_mod._request_hash(payload)
+        app_mod._IDEMPOTENCY_CACHE[key] = {"hash": req_hash, "status": "pending", "result": None, "created": time.time()}
+        resp = self._post_json("/api/spools", payload, {"Idempotency-Key": key})
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("error", resp.get_json())
+
+    def test_replay_after_completion_exact_original_success(self):
+        headers = {"Idempotency-Key": "replay-key"}
+        body = {"name": "HIPS - Grey", "material": "HIPS", "color": "Grey", "weight": 700}
+        first = self._post_json("/api/spools", body, headers)
+        self.assertEqual(first.status_code, 201)
+        first_id = first.get_json()["id"]
+        second = self._post_json("/api/spools", body, headers)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(second.get_json()["id"], first_id)
+        self.assertEqual(app_mod._LIVE_INSTANCE.create_calls, 1)
+
+
+# --------------------------------------------------------------------------- #
+# Labels                                                                      #
+# --------------------------------------------------------------------------- #
+
+
+class LabelTest(FacadeTestCase):
+    def test_label_spool_calls_agent_with_resolved_name(self):
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json()["ok"], True)
+            post.assert_called_once()
+            args, kwargs = post.call_args
+            self.assertEqual(args[0], "http://label.local/print")
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer tok-123")
+            self.assertEqual(kwargs["json"]["name"], "Spool Ten")
+            self.assertIs(kwargs["allow_redirects"], False)
+
+    def test_label_location_resolves_name(self):
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            resp = self._post_json("/api/labels", {"kind": "location", "id": 5})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(post.call_args[1]["json"]["name"], "Shelf-Five")
+
+    def test_label_unknown_id(self):
+        with mock.patch("app.requests.post") as post:
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 999})
+            self.assertEqual(resp.status_code, 404)
+            post.assert_not_called()
+
+    def test_label_bad_kind(self):
+        with mock.patch("app.requests.post") as post:
+            resp = self._post_json("/api/labels", {"kind": "printer", "id": 1})
+            self.assertEqual(resp.status_code, 400)
+            post.assert_not_called()
+
+    def test_label_missing_id(self):
+        with mock.patch("app.requests.post") as post:
+            resp = self._post_json("/api/labels", {"kind": "spool"})
+            self.assertEqual(resp.status_code, 400)
+            post.assert_not_called()
+
+    def test_demo_simulates_label_without_agent(self):
+        self._make_demo()
+        with mock.patch("app.requests.post") as post:
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 1})
+            self.assertEqual(resp.status_code, 200)
+            self.assertIs(resp.get_json()["demo"], True)
+            post.assert_not_called()
+
+    def test_upstream_error_sanitised(self):
+        # The agent returns a 500 with an opaque body; client sees only our message.
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(500)
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 502)
+            self.assertEqual(resp.get_json()["error"], "label agent error")
+
+    def test_redirect_not_followed_and_rejected(self):
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(302)
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 502)
+            self.assertEqual(post.call_args[1]["allow_redirects"], False)
+
+    def test_label_timeout_strictly_above_print_limit(self):
+        os.environ["LABEL_AGENT_TIMEOUT"] = "5"
+        os.environ["LABEL_AGENT_PRINT_LIMIT"] = "60"
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 200)
+            self.assertGreater(post.call_args[1]["timeout"], 60)
+
+    def test_token_not_leaked_in_response(self):
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            body = resp.get_data(as_text=True)
+            self.assertNotIn("tok-123", body)
+
+    def test_label_requires_json(self):
+        resp = self.client.post("/api/labels", data=json.dumps({"kind": "spool", "id": 10}), content_type="text/plain")
+        self.assertEqual(resp.status_code, 415)
+
+
+# --------------------------------------------------------------------------- #
+# Scan                                                                        #
+# --------------------------------------------------------------------------- #
+
+
+class ScanTest(FacadeTestCase):
+    def _scan_post(self, code):
+        return self._post_json("/api/scan", {"code": code})
+
+    def _scan_get(self, code):
+        return self.client.get("/api/scan", query_string={"code": code})
+
+    def test_kiosk_spool(self):
+        resp = self._scan_post("bambuddy-kiosk:spool:42")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "spool", "id": 42})
+
+    def test_kiosk_printer(self):
+        resp = self._scan_post("bambuddy-kiosk:printer:3")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "printer", "id": 3})
+
+    def test_kiosk_location(self):
+        resp = self._scan_post("bambuddy-kiosk:location:9")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "location", "id": 9})
+
+    def test_kiosk_ams(self):
+        resp = self._scan_post("bambuddy-kiosk:ams:1:0")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "ams", "id": 0, "printerId": 1, "amsId": 0})
+
+    def test_native_bare_numeric_spool(self):
+        resp = self._scan_post("42")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "spool", "id": 42})
+
+    def test_native_query_fragment_spool(self):
+        for code in ("?spool=7", "spool=7"):
+            resp = self._scan_post(code)
+            self.assertEqual(resp.status_code, 200, code)
+            self.assertEqual(resp.get_json(), {"kind": "spool", "id": 7})
+
+    def test_native_inventory_deeplink_spool(self):
+        resp = self._scan_post("https://bambuddy.local/inventory?spool=44")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "spool", "id": 44})
+
+    def test_native_spoolman_scheme_rejected(self):
+        # A Spoolman-only scheme is not a native Bambuddy id: the ids it carries
+        # need not exist here, so it is reported as an unknown label.
+        resp = self._scan_post("web+spoolman:s-5")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "unknown label")
+
+    def test_native_spoolman_path_rejected(self):
+        resp = self._scan_post("https://x.local/spool/show/8")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "unknown label")
+
+    def test_native_location_path(self):
+        resp = self._scan_post("https://bambuddy.local/inventory/locations/6")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "location", "id": 6})
+
+    def test_native_ams_path(self):
+        resp = self._scan_post("https://bambuddy.local/printers/2/ams/3")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "ams", "id": 3, "printerId": 2, "amsId": 3})
+
+    def test_native_ams_query(self):
+        resp = self._scan_post("?printer=1&ams=2")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "ams", "id": 2, "printerId": 1, "amsId": 2})
+
+    def test_custom_identifier_resolved_via_state(self):
+        resp = self._scan_post("bambuddy-kiosk:location:Shelf-Five")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "location", "id": 5})
+
+    def test_custom_identifier_not_found_rejected(self):
+        resp = self._scan_post("bambuddy-kiosk:location:No-Such-Bin")
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "unknown label")
+
+    def test_config_secret_rejected(self):
+        code = "bambuddy://config?v=1&url=http%3A%2F%2Fhost&key=SECRETTOKEN"
+        resp = self._scan_post(code)
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "unknown label")
+        self.assertNotIn("SECRETTOKEN", resp.get_data(as_text=True))
+
+    def test_arbitrary_url_rejected(self):
+        resp = self._scan_post("https://example.com/whatever")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_native_inventory_location_id_deeplink(self):
+        for code in ("https://bambuddy.local/inventory?location_id=5",
+                     "?location_id=9",
+                     "inventory?location_id=6"):
+            resp = self._scan_post(code)
+            self.assertEqual(resp.status_code, 200, code)
+            self.assertEqual(resp.get_json()["kind"], "location", code)
+            self.assertEqual(resp.get_json()["id"], int(code.rsplit("location_id=", 1)[-1]), code)
+
+    def test_numeric_id_must_exist_in_state(self):
+        for code in ("bambuddy-kiosk:spool:999",
+                     "bambuddy-kiosk:printer:99",
+                     "bambuddy-kiosk:location:99",
+                     "999"):
+            resp = self._scan_post(code)
+            self.assertEqual(resp.status_code, 404, code)
+            self.assertEqual(resp.get_json()["error"], "unknown label", code)
+
+    def test_ams_unit_must_exist_on_printer(self):
+        for code in ("bambuddy-kiosk:ams:1:9",
+                     "bambuddy-kiosk:ams:99:0",
+                     "https://bambuddy.local/printers/1/ams/9",
+                     "?printer=1&ams=9"):
+            resp = self._scan_post(code)
+            self.assertEqual(resp.status_code, 404, code)
+            self.assertEqual(resp.get_json()["error"], "unknown label", code)
+
+    def test_zero_spool_id_rejected(self):
+        resp = self._scan_post("bambuddy-kiosk:spool:0")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_zero_printer_id_ams_rejected(self):
+        resp = self._scan_post("bambuddy-kiosk:ams:0:2")
+        self.assertEqual(resp.status_code, 404)
+
+    def test_missing_code_400(self):
+        resp = self.client.get("/api/scan")
+        self.assertEqual(resp.status_code, 400)
+
+    def test_get_compatibility(self):
+        resp = self._scan_get("bambuddy-kiosk:spool:42")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"kind": "spool", "id": 42})
+
+    def test_scan_post_requires_json(self):
+        resp = self.client.post("/api/scan", data=json.dumps({"code": "42"}), content_type="text/plain")
+        self.assertEqual(resp.status_code, 415)
+
+    def test_scan_error_never_echoes_payload(self):
+        code = "bambuddy://config?v=1&url=u&key=PRIVATEKEY"
+        resp = self._scan_post(code)
+        self.assertNotIn("PRIVATEKEY", resp.get_data(as_text=True))
+        self.assertNotIn("config", resp.get_data(as_text=True).lower())
+
+    def test_scan_with_cross_origin_post_is_allowed(self):
+        # POSTing a scan is a read; cross-origin browsers must not be blocked.
+        resp = self._post_json("/api/scan", {"code": "bambuddy-kiosk:spool:42"}, {"Origin": "http://evil"})
+        self.assertEqual(resp.status_code, 200)
+
+
+# --------------------------------------------------------------------------- #
+# Cross-origin / CSRF for mutations                                           #
+# --------------------------------------------------------------------------- #
+
+
+class OriginTest(FacadeTestCase):
+    def test_cross_origin_post_rejected(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1}, {"Origin": "http://evil"})
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn("error", resp.get_json())
+
+    def test_same_origin_post_allowed(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1}, {"Origin": "http://localhost"})
+        self.assertEqual(resp.status_code, 201)
+
+    def test_no_origin_post_allowed(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1})
+        self.assertEqual(resp.status_code, 201)
+
+    def test_cross_origin_assign_rejected(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "locationId": 5}, {"Origin": "http://evil"})
+        self.assertEqual(resp.status_code, 403)
+
+    def test_cross_origin_label_rejected(self):
+        resp = self._post_json("/api/labels", {"kind": "spool", "id": 10}, {"Origin": "http://evil"})
+        self.assertEqual(resp.status_code, 403)
+
+
+# --------------------------------------------------------------------------- #
+# Demo mutation persistence                                                    #
+# --------------------------------------------------------------------------- #
+
+
+class DemoPersistenceTest(FacadeTestCase):
+    def test_create_persists_across_requests(self):
+        self._make_demo()
+        resp = self._post_json("/api/spools", {"name": "Demo - Purple", "material": "PLA", "color": "Purple", "weight": 500})
+        self.assertEqual(resp.status_code, 201)
+        new_id = resp.get_json()["id"]
+        state = self.client.get("/api/state").get_json()
+        ids = [s["id"] for s in state["spools"]]
+        self.assertIn(new_id, ids)
+        self.assertTrue(any(s["id"] == new_id and s["name"] == "Demo - Purple" for s in state["spools"]))
+
+    def test_assign_updates_slot_and_spool(self):
+        self._make_demo()
+        resp = self._post_json("/api/assign", {"spoolId": 1, "printerId": 1, "amsId": 0, "slot": 3})
+        self.assertEqual(resp.status_code, 200)
+        state = self.client.get("/api/state").get_json()
+        h3c = next(p for p in state["printers"] if p["id"] == 1)
+        ams = next(a for a in h3c["ams"] if a["id"] == 0)
+        occupied = [s["spoolId"] for s in ams["slots"] if s["spoolId"] == 1]
+        self.assertEqual(occupied, [1])
+        spool = next(s for s in state["spools"] if s["id"] == 1)
+        self.assertEqual(spool["printer"], 1)
+        self.assertEqual(spool["amsId"], 0)
+        self.assertEqual(spool["slot"], 3)
+
+    def test_assign_to_location_updates_spool(self):
+        self._make_demo()
+        resp = self._post_json("/api/assign", {"spoolId": 2, "locationId": 2})
+        self.assertEqual(resp.status_code, 200)
+        state = self.client.get("/api/state").get_json()
+        spool = next(s for s in state["spools"] if s["id"] == 2)
+        self.assertEqual(spool["location"], 2)
+
+    def test_demo_state_has_ams_slots(self):
+        self._make_demo()
+        state = self.client.get("/api/state").get_json()
+        for printer in state["printers"]:
+            self.assertIn("ams", printer)
+            for ams in printer["ams"]:
+                self.assertIn("slots", ams)
+
+    def test_demo_thumbnail_svg_files(self):
+        self._make_demo()
+        for printer_id in (1, 2):
+            resp = self.client.get(f"/api/printers/{printer_id}/thumbnail")
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.mimetype, "image/svg+xml")
+
+
+if __name__ == "__main__":
+    unittest.main()

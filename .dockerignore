@@ -1,0 +1,29 @@
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Keys / certs
+*.pem
+*.key
+
+# Virtualenvs
+.venv/
+venv/
+
+# VCS
+.git/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Node
+node_modules/
+
+# Graphify artifacts
+graphify-out/

@@ -1,0 +1,395 @@
+"""Authenticated, serializing USB B1 label agent for the bambuddy kiosk.
+
+Exposes a Flask app (``label_agent:app``) with a single endpoint:
+
+    POST /print
+        Authorization: Bearer <LABEL_AGENT_TOKEN>
+        {"kind": "spool"|"location", "id": <positive int|digit string>, "name": "<text>"}
+
+The endpoint renders a 320x240 1-bit PNG containing a QR code for
+``bambuddy-kiosk:{kind}:{id}`` plus bounded human-readable text, then hands it to
+the niimprintx CLI (USB serial, B1, density 5) without conflating transport
+failures with successes.
+
+Security posture:
+  * Auth is required and fails closed. The bearer token is compared in constant
+    time (``hmac.compare_digest``).
+  * Request bodies and individual fields are bounded.
+  * The rendered PNG is written to a private temp directory and removed after the
+    print; the token is never logged, and raw driver output is discarded.
+  * Prints are serialized with a non-blocking lock (gunicorn runs 1 worker, 2
+    threads): a request that arrives while a print is in flight gets an immediate
+    409 (printer busy) instead of waiting behind a potentially long job.
+"""
+
+from __future__ import annotations
+
+import hmac
+import io
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+import qrcode
+from flask import Flask, jsonify, request
+from PIL import Image, ImageDraw, ImageFont
+
+# ---------------------------------------------------------------------------
+# Configuration (all read from the environment at call time; no secrets logged)
+# ---------------------------------------------------------------------------
+
+VALID_KINDS = ("spool", "location")
+
+# Rendering constants.
+IMAGE_WIDTH = 320
+IMAGE_HEIGHT = 240
+QUIET_ZONE_MODULES = 4            # quiet zone >= 4 modules (enforced via border)
+TEXT_BAND_HEIGHT = 36             # reserved height at the bottom for the name
+QR_REGION_TOP_MARGIN = 0
+TEXT_FONT_SIZE = 22
+
+# Input bounds.
+MAX_NAME_CHARS = 60               # hard cap on the stored/rendered name
+MAX_ID = 2_147_483_647             # cap on the spool/location id (10 digits)
+MAX_CONTENT_LENGTH = 8 * 1024      # hard cap on the request body
+MAX_TEXT_WIDTH = IMAGE_WIDTH - 16  # pixels available for the name before wrap
+
+# niimprintx invocation.
+DEFAULT_PRINT_TIMEOUT_SECONDS = 30
+MIN_PRINT_TIMEOUT_SECONDS = 1
+MAX_PRINT_TIMEOUT_SECONDS = 60
+MODEL_FLAG = "b1"
+CONNECTION_FLAG = "usb"
+DENSITY_FLAG = "5"                 # niimprintx density 1-5; fixed at 5 per spec
+
+# Sanitized, fixed HTTP error messages. Raw driver output and Python exception
+# text are never echoed to the client, so no secrets embedded in those strings
+# can leak into the API response.
+ERR_AUTH = "missing or invalid authorization"
+ERR_NOT_CONFIGURED = "server token not configured"
+ERR_BAD_JSON = "request body must be valid JSON"
+ERR_RENDER = "render failed"
+ERR_TIMEOUT = "print timed out"
+ERR_PRINT = "print failed"
+ERR_BUSY = "printer busy"
+
+# ---------------------------------------------------------------------------
+# Flask app
+# ---------------------------------------------------------------------------
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_CONTENT_LENGTH
+
+# Serializes prints. gunicorn --workers 1 --threads 2 means up to two request
+# threads can reach a print concurrently; this lock forces strictly sequential,
+# non-overlapping device access. It is acquired non-blocking so a request that
+# cannot get the device immediately reports 409 instead of queueing.
+_PRINT_LOCK = threading.Lock()
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+
+def _bearer_token(auth_header: str | None) -> str | None:
+    """Return the token from an ``Authorization: Bearer <token>`` header, or None."""
+    if not auth_header:
+        return None
+    parts = auth_header.split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def _token_is_valid(provided: str | None, expected: str) -> bool:
+    """Constant-time comparison. Fails closed when ``expected`` is empty."""
+    if not expected:
+        return False
+    if not provided:
+        return False
+    # compare_digest on str requires ASCII; tokens are expected to be ASCII. It
+    # returns False for differing lengths without early content comparison, and
+    # never leaks the content of longer common prefixes otherwise.
+    try:
+        return hmac.compare_digest(provided, expected)
+    except ValueError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+class PayloadError(ValueError):
+    """Raised when the request body does not satisfy the label schema."""
+
+
+class PrinterBusy(Exception):
+    """Raised when a print is requested during an in-flight print."""
+
+
+def _parse_positive_id(raw_id) -> int:
+    """Return a positive integer id, accepting a JSON number or a digit string."""
+    if isinstance(raw_id, bool):
+        raise PayloadError("id must be a positive integer")
+    if isinstance(raw_id, int):
+        value = raw_id
+    elif isinstance(raw_id, str):
+        text = raw_id.strip()
+        if not text.isdigit():
+            raise PayloadError("id must be a positive integer (digits)")
+        value = int(text)
+    else:
+        raise PayloadError("id must be a positive integer (number or string)")
+    if value < 1:
+        raise PayloadError("id must be a positive integer (>= 1)")
+    if value > MAX_ID:
+        raise PayloadError(f"id must be <= {MAX_ID}")
+    return value
+
+
+def _validate_payload(payload) -> tuple[str, int, str]:
+    """Validate and normalize the request body.
+
+    Returns ``(kind, id, name)`` or raises :class:`PayloadError`.
+    """
+    if not isinstance(payload, dict):
+        raise PayloadError("request body must be a JSON object")
+
+    kind = payload.get("kind")
+    if kind not in VALID_KINDS:
+        raise PayloadError("kind must be 'spool' or 'location'")
+
+    ident = _parse_positive_id(payload.get("id"))
+
+    name = payload.get("name")
+    if name is None or not isinstance(name, str):
+        raise PayloadError("name must be a string")
+    name = name.strip()
+    if len(name) > MAX_NAME_CHARS:
+        name = name[:MAX_NAME_CHARS]
+
+    return kind, ident, name
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+def _truncate_to_fit(font: ImageFont.ImageFont, text: str, max_width: int) -> str:
+    """Truncate ``text`` (with a trailing ellipsis) so it fits ``max_width``."""
+    if font.getlength(text) <= max_width:
+        return text
+    ellipsis = "..."
+    # Use an integer-pixel-greedy loop; the text is bounded to MAX_NAME_CHARS.
+    available = max_width - font.getlength(ellipsis)
+    if available <= 0:
+        return ellipsis
+    for length in range(len(text), 0, -1):
+        candidate = text[:length]
+        if font.getlength(candidate) <= available:
+            return candidate + ellipsis
+    return ellipsis
+
+
+def render_label_png(kind: str, ident: int, name: str) -> bytes:
+    """Render a 320x240 1-bit white-background PNG.
+
+    The QR code encodes ``bambuddy-kiosk:{kind}:{id}`` and is drawn with an
+    integral (integer) pixel-per-module scale and a >= 4 module quiet zone. The
+    human-readable ``name`` sits in a bounded text band at the bottom.
+    """
+    data = f"bambuddy-kiosk:{kind}:{ident}"
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_L,
+        box_size=1,
+        border=QUIET_ZONE_MODULES,
+    )
+    qr.add_data(data)
+    qr.make(fit=True)
+    matrix = qr.get_matrix()
+    module_count = len(matrix)
+
+    # Integral module size. The QR may never overlap the text band.
+    region_height = IMAGE_HEIGHT - TEXT_BAND_HEIGHT - QR_REGION_TOP_MARGIN
+    scale = min(IMAGE_WIDTH // module_count, region_height // module_count)
+    if scale < 1:
+        scale = 1
+    qr_pixels = module_count * scale
+
+    image = Image.new("1", (IMAGE_WIDTH, IMAGE_HEIGHT), 1)  # 1 = white
+    draw = ImageDraw.Draw(image)
+
+    left = (IMAGE_WIDTH - qr_pixels) // 2
+    top = QR_REGION_TOP_MARGIN + (region_height - qr_pixels) // 2
+
+    for row_index, row in enumerate(matrix):
+        for col_index, is_dark in enumerate(row):
+            if is_dark:
+                x0 = left + col_index * scale
+                y0 = top + row_index * scale
+                draw.rectangle(
+                    [x0, y0, x0 + scale - 1, y0 + scale - 1],
+                    fill=0,  # 0 = black
+                )
+
+    if name:
+        font = ImageFont.load_default(size=TEXT_FONT_SIZE)
+        fitted_name = _truncate_to_fit(font, name, MAX_TEXT_WIDTH)
+        text_center_y = (IMAGE_HEIGHT - TEXT_BAND_HEIGHT) + (TEXT_BAND_HEIGHT // 2)
+        draw.text(
+            (IMAGE_WIDTH // 2, text_center_y),
+            fitted_name,
+            font=font,
+            fill=0,
+            anchor="mm",
+        )
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# niimprintx invocation
+# ---------------------------------------------------------------------------
+
+def _niimprint_argv(image_path: str) -> list[str]:
+    """Build the fixed argv used to invoke the niimprintx CLI.
+
+    ``python SCRIPT -m b1 -c usb -a DEVICE -i FILE -d 5``
+    """
+    script = os.environ.get("NIIMPRINT_PATH", "")
+    if not script or not os.path.isabs(script):
+        raise RuntimeError("NIIMPRINT_PATH must be an absolute path to the niimprintx CLI script")
+
+    device = os.environ.get("NIIMBOT_DEVICE", "")
+    if not device:
+        raise RuntimeError("NIIMBOT_DEVICE must be set to a stable serial device path")
+
+    interpreter = os.environ.get("NIIMPRINT_PYTHON") or sys.executable
+
+    return [
+        interpreter,
+        script,
+        "-m", MODEL_FLAG,
+        "-c", CONNECTION_FLAG,
+        "-a", device,
+        "-i", image_path,
+        "-d", DENSITY_FLAG,
+    ]
+
+
+def _print_timeout() -> int:
+    """Return the configured print timeout, clamped to the sane 1..60 second range."""
+    configured = os.environ.get("LABEL_AGENT_PRINT_TIMEOUT", "")
+    if not configured.strip():
+        return DEFAULT_PRINT_TIMEOUT_SECONDS
+    try:
+        value = int(configured.strip())
+    except ValueError:
+        return DEFAULT_PRINT_TIMEOUT_SECONDS
+    return max(MIN_PRINT_TIMEOUT_SECONDS, min(MAX_PRINT_TIMEOUT_SECONDS, value))
+
+
+def _print_label(png_bytes: bytes) -> None:
+    """Write ``png_bytes`` to a secure temp file and run niimprintx once.
+
+    The lock is acquired non-blocking: if another print is already in flight a
+    :class:`PrinterBusy` is raised immediately rather than waiting behind a
+    potentially long job. Raises on any failure (non-zero exit, timeout, or unable
+    to launch) and never returns normally unless the subprocess exited 0.
+    """
+    script = os.environ.get("NIIMPRINT_PATH", "")
+    if not script or not os.path.isabs(script):
+        raise RuntimeError("NIIMPRINT_PATH must be an absolute path to the niimprintx CLI script")
+    device = os.environ.get("NIIMBOT_DEVICE", "")
+    if not device:
+        raise RuntimeError("NIIMBOT_DEVICE must be set to a stable serial device path")
+
+    timeout = _print_timeout()
+
+    # Private temp dir (mode 0o700 by default) so the rendered label is not
+    # readable by other users and is cleaned up unconditionally.
+    tmp_dir = tempfile.mkdtemp(prefix="bambuddy-label-")
+    image_path = os.path.join(tmp_dir, "label.png")
+    try:
+        with open(image_path, "wb") as handle:
+            handle.write(png_bytes)
+
+        if not _PRINT_LOCK.acquire(blocking=False):
+            raise PrinterBusy()
+        try:
+            argv = _niimprint_argv(image_path)
+            result = subprocess.run(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"niimprintx exited {result.returncode}")
+        finally:
+            _PRINT_LOCK.release()
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# API handlers
+# ---------------------------------------------------------------------------
+
+@app.route("/health", methods=["GET"])
+def health() -> "flask.Response":
+    """Liveness probe for the service manager."""
+    return jsonify({"status": "ok"})
+
+
+@app.route("/print", methods=["POST"])
+def print_label() -> tuple["flask.Response", int]:
+    """Handle POST /print (authenticated, serializing, fails closed)."""
+    expected_token = os.environ.get("LABEL_AGENT_TOKEN", "")
+    provided_token = _bearer_token(request.headers.get("Authorization"))
+
+    if not expected_token:
+        return jsonify({"status": "error", "error": ERR_NOT_CONFIGURED}), 401
+    if not _token_is_valid(provided_token, expected_token):
+        return jsonify({"status": "error", "error": ERR_AUTH}), 401
+
+    payload = request.get_json(silent=True)
+    if payload is None:
+        return jsonify({"status": "error", "error": ERR_BAD_JSON}), 400
+
+    try:
+        kind, ident, name = _validate_payload(payload)
+    except PayloadError as exc:
+        return jsonify({"status": "error", "error": str(exc)}), 400
+
+    try:
+        png_bytes = render_label_png(kind, ident, name)
+    except Exception:  # noqa: BLE001 - any render failure is a server error
+        return jsonify({"status": "error", "error": ERR_RENDER}), 500
+
+    try:
+        _print_label(png_bytes)
+    except PrinterBusy:
+        return jsonify({"status": "error", "error": ERR_BUSY}), 409
+    except subprocess.TimeoutExpired:
+        return jsonify({"status": "error", "error": ERR_TIMEOUT}), 504
+    except (OSError, RuntimeError):
+        return jsonify({"status": "error", "error": ERR_PRINT}), 502
+
+    # The subprocess exited 0 - and only now do we report success.
+    return jsonify({"status": "ok", "kind": kind, "id": ident}), 200
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=9111)
