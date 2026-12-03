@@ -17,6 +17,8 @@ import time
 import unittest
 from unittest import mock
 
+import bambuddy  # noqa: F401  (provides PlacementCleanupError for a partial test)
+
 # Ensure the repo root is importable when discovery is started elsewhere.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -88,6 +90,13 @@ class FakeLive:
         if printer_id == 1:
             return b"FAKEIMAGE", "image/png"
         raise KeyError(printer_id)
+
+
+class PlacementCleanupLive(FakeLive):
+    """A backend whose ``assign`` always reports a partial placement."""
+
+    def assign(self, data):
+        raise bambuddy.PlacementCleanupError("partial placement")
 
 
 class FacadeTestCase(unittest.TestCase):
@@ -310,6 +319,50 @@ class AssignTest(FacadeTestCase):
     def test_rejects_extra_field(self):
         resp = self._post_json("/api/assign", {"spoolId": 10, "locationId": 5, "extra": 1})
         self.assertEqual(resp.status_code, 400)
+
+    def test_assign_to_slot_zero_zero(self):
+        # A zero AMS id and zero slot are valid targets, not "absent".
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 0, "slot": 0})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(app_mod._LIVE_INSTANCE.spools[0]["assignment"], {"printerId": 1, "amsId": 0, "slot": 0})
+
+    def test_rejects_unknown_ams_no_write(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 9, "slot": 0})
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "AMS not found on printer")
+        self.assertNotIn("assignment", app_mod._LIVE_INSTANCE.spools[0])
+
+    def test_rejects_unknown_slot_no_write(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 0, "slot": 9})
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "slot not found on printer")
+        self.assertNotIn("assignment", app_mod._LIVE_INSTANCE.spools[0])
+
+    def test_rejects_unknown_ams_on_printer_with_no_ams(self):
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 3, "amsId": 0, "slot": 0})
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "AMS not found on printer")
+        self.assertNotIn("assignment", app_mod._LIVE_INSTANCE.spools[0])
+
+    def test_placement_cleanup_error_conflict(self):
+        app_mod._LIVE_INSTANCE = PlacementCleanupLive()
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 0, "slot": 0})
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(
+            resp.get_json()["error"],
+            "Placement partially applied. Check the spool in Bambuddy before retrying.",
+        )
+
+    def test_generic_assign_error_still_500(self):
+        class BoomLive(FakeLive):
+            def assign(self, data):
+                raise RuntimeError("boom")
+
+        app_mod._LIVE_INSTANCE = BoomLive()
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 0, "slot": 0})
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.get_json()["error"], "assign failed")
+        self.assertNotIn("boom", resp.get_data(as_text=True))
 
 
 # --------------------------------------------------------------------------- #
