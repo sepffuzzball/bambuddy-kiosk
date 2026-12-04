@@ -467,6 +467,176 @@ class StateMappingTests(unittest.TestCase):
         )
 
 
+class RackExternalTests(unittest.TestCase):
+    """The AMS 3H rack (unit 32) and synthetic external (unit 255) shaping.
+
+    The upstream serialises ``status.vt_tray`` with one entry per external input:
+    the H3C reports all nine, but only the ports that carry filament or a known
+    assignment are real bypass paths. Positions 2 and 4 have no bypass at all.
+    The adapter must only advertise the real ones so the facade validation cannot
+    accept a write to a port with no bypass, while a regular printer must keep its
+    reported empty external inputs (254/255) assignable.
+    """
+
+    def _rack_status(self, pid=1):
+        def blank():
+            return {"tray_color": "00000000", "tray_type": "", "tray_sub_brands": "", "remain": -1, "exists": None}
+
+        return {
+            "id": pid,
+            "name": "H3C One",
+            "model": "H3C",
+            "connected": True,
+            "state": "RUNNING",
+            "current_print": None,
+            "subtask_name": None,
+            "gcode_file": None,
+            "progress": None,
+            "cover_url": None,
+            "ams": [
+                {
+                    "id": 32,
+                    "serial_number": "Z-3H",
+                    "tray": [
+                        {"id": i, "exists": True, "tray_type": "PLA", "tray_sub_brands": "PLA"}
+                        for i in range(9)
+                    ],
+                }
+            ],
+            "vt_tray": [
+                {"id": 255, "tray_color": "FFFFFFFF", "tray_type": "TPU", "tray_sub_brands": "TPU 95A", "remain": 1320},  # Ext-1
+                {"id": 254, **blank()},  # position 2, no bypass
+                {"id": 253, **blank()},  # position 3
+                {"id": 252, **blank()},  # position 4, no bypass
+                {"id": 251, **blank()},  # position 5
+                {"id": 250, "tray_color": "1F1F1FFF", "tray_type": "TPU", "tray_sub_brands": "TPU 95A", "remain": 900},  # Ext-6
+                {"id": 249, **blank()},  # position 7
+                {"id": 248, **blank()},  # position 8
+                {"id": 247, **blank()},  # position 9
+            ],
+        }
+
+    def _state_for(self, statuses, printer=None):
+        printer = printer or {"id": 1, "name": "H3C One", "model": "H3C"}
+        responses = [
+            _resp_json([printer]),
+            _resp_json(SPOOLS),
+            _resp_json(LOCATIONS),
+            _resp_json([]),  # no assignments
+            _resp_json(statuses),
+        ]
+        live = make_live(RecordingTransport(*responses), printer_ids="1")
+        return live.state()["printers"][0]
+
+    def test_rack_filters_inactive_placeholders(self):
+        # Nine raw vt entries, only two populated. The external unit must only
+        # advertise the two real bypass ports: positions 2 and 4 (ids 254/252)
+        # have no bypass path, and the blank placeholders carry no filament.
+        printer = self._state_for(self._rack_status())
+
+        self.assertEqual(printer["model"], "H3C")
+        ams = printer["ams"]
+        rack = next(a for a in ams if a["id"] == 32)
+        self.assertEqual(rack["name"], "AMS 3H")
+        self.assertEqual(rack["layout"], "rack-3h")
+        self.assertEqual(rack["slots"][0]["slot"], 0)
+        self.assertEqual(len(rack["slots"]), 9)
+
+        ext = next(a for a in ams if a["id"] == 255)
+        self.assertEqual(ext["name"], "External")
+        self.assertEqual(ext["layout"], "external")
+        # Only Ext-1 (slot 1 / position 1) and Ext-6 (slot 5 / position 6) remain.
+        self.assertEqual([s["slot"] for s in ext["slots"]], [1, 5])
+        self.assertEqual([s["position"] for s in ext["slots"]], [1, 6])
+        self.assertEqual([s["name"] for s in ext["slots"]], ["TPU 95A", "TPU 95A"])
+        # No colour is fabricated for a blank placeholder and none leaks through.
+        self.assertEqual(ext["slots"][0]["color"], "#FFFFFFFF")
+        self.assertTrue(all("0" * 8 not in (s["color"] or "") for s in ext["slots"]))
+
+    def test_rack_never_derives_position_from_assignment_slot(self):
+        printer = self._state_for(self._rack_status())
+        ext = next(a for a in printer["ams"] if a["id"] == 255)
+        # Ext-6 stores under assignment slot 5 but faces physical position 6;
+        # the two coordinates are unrelated.
+        six = next(s for s in ext["slots"] if s["slot"] == 5)
+        self.assertEqual(six["position"], 6)
+        self.assertEqual(six["slot"], 5)
+
+    def test_rack_keeps_placeholder_with_known_assignment(self):
+        # A blank placeholder that holds a manual assignment is a real bypass even
+        # without a filament label.
+        status = self._rack_status()
+        for vt in status["vt_tray"]:
+            if vt["id"] == 247:
+                vt["tray_color"] = "00000000"
+                vt["tray_type"] = ""
+                vt["tray_sub_brands"] = ""
+        responses = [
+            _resp_json([{"id": 1, "name": "H3C One", "model": "H3C"}]),
+            _resp_json(SPOOLS),
+            _resp_json(LOCATIONS),
+            _resp_json([{"printer_id": 1, "ams_id": 255, "tray_id": 2, "spool_id": 10}]),
+            _resp_json(status),
+        ]
+        live = make_live(RecordingTransport(*responses), printer_ids="1")
+        printer = live.state()["printers"][0]
+        ext = next(a for a in printer["ams"] if a["id"] == 255)
+        nine = next(s for s in ext["slots"] if s["slot"] == 2)
+        self.assertEqual(nine["position"], 9)
+        self.assertEqual(nine["spoolId"], 10)
+        self.assertTrue(nine["name"] == "")
+
+    def test_non_rack_keeps_empty_external_targets(self):
+        # On a regular printer only the generic 254/255 inputs are reported; even
+        # when empty they stay in the unit so an empty external port is assignable.
+        status = {
+            "id": 1,
+            "name": "A1 One",
+            "model": "A1",
+            "connected": True,
+            "state": "IDLE",
+            "current_print": None,
+            "subtask_name": None,
+            "gcode_file": None,
+            "progress": None,
+            "cover_url": None,
+            "ams": [],
+            "vt_tray": [
+                {"id": 254, "tray_color": "00000000", "tray_type": "", "tray_sub_brands": "", "remain": -1},
+                {"id": 255, "tray_color": "00000000", "tray_type": "", "tray_sub_brands": "", "remain": -1},
+            ],
+        }
+        printer = self._state_for(status, printer={"id": 1, "name": "A1 One", "model": "A1"})
+        ext = next(a for a in printer["ams"] if a["id"] == 255)
+        self.assertEqual(ext["layout"], "external")
+        # Both generic external inputs are kept, with no rack position.
+        self.assertEqual([s["slot"] for s in ext["slots"]], [0, 1])
+        self.assertEqual([s["position"] for s in ext["slots"]], [None, None])
+
+    def test_external_identity_helpers(self):
+        # The global tray id -> assignment slot / physical position tables.
+        self.assertEqual(Live._external_slot_index(254), 0)
+        self.assertEqual(Live._external_slot_index(255), 1)
+        self.assertEqual(Live._external_slot_index(247), 2)
+        self.assertEqual(Live._external_slot_index(253), 8)
+        self.assertIsNone(Live._external_slot_index(246))
+        self.assertEqual(Live._external_position(255), 1)
+        self.assertEqual(Live._external_position(247), 9)
+        self.assertEqual(Live._external_position(250), 6)
+
+    def test_external_presence_requires_content(self):
+        present = Live._external_slot_present
+        # Explicit true, a real material/sub-brand, or a known assignment count.
+        self.assertTrue(present(True, "", None))
+        self.assertTrue(present(None, "TPU", None))
+        self.assertTrue(present(None, "", 10))
+        # An explicit false neither adds nor removes presence.
+        self.assertTrue(present(False, "TPU", None))
+        self.assertFalse(present(False, "", None))
+        self.assertFalse(present(None, "", None))
+        self.assertFalse(present(None, "   ", None))
+
+
 class CreateSpoolTests(unittest.TestCase):
     def test_create_spool_posts_payload_and_returns_id(self):
         transport = RecordingTransport(_resp_json({"id": 99, "material": "PLA"}))
@@ -625,6 +795,37 @@ class AssignTests(unittest.TestCase):
                     {"location_id": None, "storage_location": None},
                 ),
             ],
+        )
+
+    def test_assign_external_slot_forwards_slot_index(self):
+        # The external unit's assignment coordinate is a slot index (0-8), never
+        # the physical position. Assigning to Ext-9 (assignment slot 2) must POST
+        # tray_id=2, not position 9, because upstream stores external assignments
+        # under the slot index and translates only for fingerprinting.
+        transport = RecordingTransport(
+            _resp_json([]),                    # authoritative read
+            _resp_json({"id": 1}),             # POST assignment
+            _resp_json({"id": 10, "location_id": None, "storage_location": None}),  # PATCH clear bin
+        )
+        live = make_live(transport, printer_ids="1")
+        live.assign({"spoolId": 10, "printerId": 1, "amsId": 255, "slot": 2})
+
+        calls = self._calls(transport)
+        self.assertEqual(
+            calls[1],
+            (
+                "POST",
+                "https://bambuddy.example.com/api/v1/inventory/assignments",
+                {"spool_id": 10, "printer_id": 1, "ams_id": 255, "tray_id": 2, "move": True},
+            ),
+        )
+        self.assertEqual(
+            calls[2],
+            (
+                "PATCH",
+                "https://bambuddy.example.com/api/v1/inventory/spools/10",
+                {"location_id": None, "storage_location": None},
+            ),
         )
 
     def test_assign_slot_rejects_out_of_scope_source_or_destination(self):

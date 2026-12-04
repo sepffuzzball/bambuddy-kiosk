@@ -40,6 +40,23 @@ from typing import Any
 DEFAULT_API_PREFIX = "/api/v1"
 DEFAULT_TIMEOUT = 10.0
 
+# The H3C's rack AMS 3H is reported as unit 32 with nine physical slots (0-8).
+RACK_AMS_ID = 32
+RACK_LAYOUT = "rack-3h"
+
+# The external (bypass) inputs are synthesised as one unit, id 255. Bambu Studio
+# global tray ids: 254/255 are the generic external inputs, 247-253 are the rack
+# printer's per-hotend external ports (physical position = 256 - id). Positions
+# 2 and 4 have no external bypass path and are AMS-only. The id 254/255 pair are
+# the only external inputs on a non-rack printer and carry no rack position.
+EXTERNAL_AMS_ID = 255
+EXTERNAL_LAYOUT = "external"
+EXTERNAL_DEPUTY_ID = 254
+EXTERNAL_MAIN_ID = 255
+RACK_EXTERNAL_MIN = 247
+RACK_EXTERNAL_MAX = 253
+NO_BYPASS_POSITIONS = (2, 4)
+
 # Serialises all kiosk placements in this process. Slot assignment and storage
 # PATCH are independent upstream, so two concurrent requests could otherwise
 # interleave and leave a spool in two places (or clear a slot the other one just
@@ -521,6 +538,126 @@ class Live:
         """
         return assignments.get((printer_id, ams_id, slot_id))
 
+    # -- rack / external tray identity ------------------------------------
+
+    @staticmethod
+    def _is_rack_model(model) -> bool:
+        """Whether a printer model is an H3C / N10 rack printer.
+
+        The H3C reports its rack AMS 3H as unit 32 and uses per-hotend external
+        inputs; the N10 (and its module type ``n10a``) are the same rack family.
+        Model names are matched by prefix so "H3C" and "H3C Pro" both count.
+        """
+        if not isinstance(model, str) or not model.strip():
+            return False
+        m = model.strip().upper()
+        return m.startswith("H3C") or m.startswith("N10")
+
+    @staticmethod
+    def _external_slot_index(global_id: int) -> int | None:
+        """The assignment tray id an external global id is stored under.
+
+        Global 254 -> 0, 255 -> 1, and the rack ports 247-253 -> 2-8 (``id - 245``).
+        None for anything else, which the caller must ignore.
+        """
+        if global_id in (EXTERNAL_DEPUTY_ID, EXTERNAL_MAIN_ID):
+            return global_id - EXTERNAL_DEPUTY_ID
+        if RACK_EXTERNAL_MIN <= global_id <= RACK_EXTERNAL_MAX:
+            return global_id - RACK_EXTERNAL_MIN + 2
+        return None
+
+    @staticmethod
+    def _external_position(global_id: int) -> int:
+        """The 1-based rack physical position an external port feeds: ``256 - id``.
+
+        Never derived from the assignment tray id: the storage coordinate (via
+        ``external_slot_index``) and the hotend-facing position are unrelated.
+        """
+        return 256 - global_id
+
+    def _printer_is_rack(self, model, raw_ams, raw_vt) -> bool:
+        """Whether a printer is a rack printer by model, unit 32 or wider vt ids.
+
+        A rack printer is recognised when its model is H3C/N10, when it reports
+        the rack AMS 3H unit (id 32), or when its virtual tray carries a wider
+        external id (247-253). Any one signal is enough.
+        """
+        if self._is_rack_model(model):
+            return True
+        if isinstance(raw_ams, list):
+            for unit in raw_ams:
+                if isinstance(unit, dict) and _coerce_int(unit.get("id"), "ams.id") == RACK_AMS_ID:
+                    return True
+        if isinstance(raw_vt, list):
+            for vt in raw_vt:
+                if not isinstance(vt, dict):
+                    continue
+                gid = _coerce_int(vt.get("id"), "vt.id")
+                if gid is not None and RACK_EXTERNAL_MIN <= gid <= RACK_EXTERNAL_MAX:
+                    return True
+        return False
+
+    @staticmethod
+    def _external_slot_present(exists, name: str, spool_id: int | None) -> bool:
+        """Whether an external slot carries filament or a known assignment.
+
+        The upstream serialises ``vt_tray`` without an ``exists`` flag and reports
+        an empty placeholder for the unused ports (``tray_type`` ``""``, colour
+        ``00000000``, ``remain`` -1, ``exists`` null), so presence is never inferred
+        from a colour alone and never from a tag uid. A slot is only present when
+        it is explicitly ``exists:true``, when it names a material/sub-brand, or
+        when it has a known manual assignment. An explicit ``exists:false`` is
+        ignored: it neither adds nor removes presence when a material is set.
+        """
+        if exists is True:
+            return True
+        if isinstance(name, str) and name.strip():
+            return True
+        return spool_id is not None
+
+    def _external_slots(self, printer_id: int, vt_tray, assignments, rack: bool) -> list[dict]:
+        """The synthesised external unit's slots from ``status.vt_tray``.
+
+        Each slot carries the assignment ``slot``, a 1-based ``position`` (rack
+        only; None on a regular printer, which only ever has the generic 254/255
+        inputs), and the presence/name/colour/spool id. On a rack the ports at
+        physical positions 2 and 4 (input ids 254 and 252) are AMS-only, and the
+        unused placeholder ports are dropped, so the synthesised unit only advertises
+        real bypass paths and the facade validation rejects a write to a port with
+        no bypass. A regular printer keeps its reported empty external inputs (the
+        254/255 pair) so an empty external spool port stays assignable.
+        """
+        slots: list[dict] = []
+        if not isinstance(vt_tray, list):
+            return slots
+        for vt in vt_tray:
+            if not isinstance(vt, dict):
+                continue
+            gid = _coerce_int(vt.get("id"), "vt.id")
+            slot_index = self._external_slot_index(gid) if gid is not None else None
+            if slot_index is None:
+                continue
+            position = self._external_position(gid) if rack else None
+            if rack and position in NO_BYPASS_POSITIONS:
+                continue
+            exists = vt.get("exists")
+            name = str(vt.get("tray_sub_brands") or vt.get("tray_type") or "").strip()
+            spool_id = self._slot_spool_id(printer_id, EXTERNAL_AMS_ID, slot_index, assignments)
+            if rack and not self._external_slot_present(exists, name, spool_id):
+                continue
+            slots.append(
+                {
+                    "slot": slot_index,
+                    "position": position,
+                    "exists": exists,
+                    "name": name,
+                    "color": _normalize_hex_color(vt.get("tray_color")),
+                    "spoolId": spool_id,
+                }
+            )
+        slots.sort(key=lambda s: s["slot"])
+        return slots
+
     # -- public interface ------------------------------------------------
 
     def state(self) -> dict:
@@ -735,8 +872,15 @@ class Live:
         cover_available = bool(status.get("cover_url"))
         thumbnail = f"/api/printers/{pid}/thumbnail" if (active and cover_available) else None
 
-        ams = []
+        model = printer.get("model")
+        if not model:
+            model = status.get("model")
+
         raw_ams = status.get("ams")
+        raw_vt = status.get("vt_tray")
+        rack = self._printer_is_rack(model, raw_ams, raw_vt)
+
+        ams = []
         if isinstance(raw_ams, list):
             for unit in raw_ams:
                 if not isinstance(unit, dict):
@@ -744,6 +888,7 @@ class Live:
                 ams_id = _coerce_int(unit.get("id"), "ams.id")
                 if ams_id is None:
                     continue
+                is_rack_unit = ams_id == RACK_AMS_ID
                 slots = []
                 raw_trays = unit.get("tray")
                 if isinstance(raw_trays, list):
@@ -756,6 +901,7 @@ class Live:
                         slots.append(
                             {
                                 "slot": slot_id,
+                                "position": None,
                                 "exists": tray.get("exists"),
                                 "name": str(tray.get("tray_sub_brands") or tray.get("tray_type") or "").strip(),
                                 "color": _normalize_hex_color(tray.get("tray_color")),
@@ -763,12 +909,27 @@ class Live:
                             }
                         )
                 slots.sort(key=lambda s: s["slot"])
-                ams_name = str(unit.get("serial_number") or f"AMS {ams_id}")
-                ams.append({"id": ams_id, "name": ams_name, "slots": slots})
+                ams_name = "AMS 3H" if is_rack_unit else str(unit.get("serial_number") or f"AMS {ams_id}")
+                ams_unit = {"id": ams_id, "name": ams_name, "slots": slots}
+                if is_rack_unit:
+                    ams_unit["layout"] = RACK_LAYOUT
+                ams.append(ams_unit)
+
+        external_slots = self._external_slots(pid, raw_vt, assignments, rack)
+        if external_slots:
+            ams.append(
+                {
+                    "id": EXTERNAL_AMS_ID,
+                    "name": "External",
+                    "layout": EXTERNAL_LAYOUT,
+                    "slots": external_slots,
+                }
+            )
 
         return {
             "id": pid,
             "name": printer.get("name") or "",
+            "model": model,
             "status": status_text,
             "job": job,
             "progress": progress,

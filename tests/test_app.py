@@ -99,6 +99,40 @@ class PlacementCleanupLive(FakeLive):
         raise bambuddy.PlacementCleanupError("partial placement")
 
 
+class RackLive(FakeLive):
+    """A backend whose printer 1 is an H3C rack.
+
+    The rack AMS 3H unit (32) carries nine slots and the synthetic external unit
+    (255) only advertises the active bypass ports (slots 1 and 5). A stale write
+    to an inactive bypass port must be rejected by the facade validation.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.printers[0] = {
+            "id": 1,
+            "name": "H3C",
+            "model": "H3C",
+            "ams": [
+                {
+                    "id": 32,
+                    "name": "AMS 3H",
+                    "layout": "rack-3h",
+                    "slots": [{"slot": i, "position": None, "spoolId": None, "name": None} for i in range(9)],
+                },
+                {
+                    "id": 255,
+                    "name": "External",
+                    "layout": "external",
+                    "slots": [
+                        {"slot": 1, "position": 1, "exists": True, "name": "TPU", "color": None, "spoolId": None},
+                        {"slot": 5, "position": 6, "exists": True, "name": "PETG", "color": None, "spoolId": None},
+                    ],
+                },
+            ],
+        }
+
+
 class FacadeTestCase(unittest.TestCase):
     def setUp(self):
         self._saved_env = dict(os.environ)
@@ -343,6 +377,26 @@ class AssignTest(FacadeTestCase):
         self.assertEqual(resp.status_code, 404)
         self.assertEqual(resp.get_json()["error"], "AMS not found on printer")
         self.assertNotIn("assignment", app_mod._LIVE_INSTANCE.spools[0])
+
+    def test_rack_external_rejects_inactive_bypass_port(self):
+        # The external unit only advertises the active bypass ports (slots 1 and
+        # 5). A stale write to an inactive bypass port (slot 3, which the frontend
+        # would render as a rack cell) must be rejected by the facade even though
+        # both the rack AMS 3H and external units exist.
+        app_mod._LIVE_INSTANCE = RackLive()
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 255, "slot": 3})
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.get_json()["error"], "slot not found on printer")
+        self.assertNotIn("assignment", app_mod._LIVE_INSTANCE.spools[0])
+
+    def test_rack_external_accepts_active_bypass_port(self):
+        app_mod._LIVE_INSTANCE = RackLive()
+        resp = self._post_json("/api/assign", {"spoolId": 10, "printerId": 1, "amsId": 255, "slot": 5})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            app_mod._LIVE_INSTANCE.spools[0]["assignment"],
+            {"printerId": 1, "amsId": 255, "slot": 5},
+        )
 
     def test_placement_cleanup_error_conflict(self):
         app_mod._LIVE_INSTANCE = PlacementCleanupLive()
@@ -723,17 +777,34 @@ class DemoPersistenceTest(FacadeTestCase):
 
     def test_assign_updates_slot_and_spool(self):
         self._make_demo()
-        resp = self._post_json("/api/assign", {"spoolId": 1, "printerId": 1, "amsId": 0, "slot": 3})
+        resp = self._post_json("/api/assign", {"spoolId": 1, "printerId": 1, "amsId": 32, "slot": 3})
         self.assertEqual(resp.status_code, 200)
         state = self.client.get("/api/state").get_json()
         h3c = next(p for p in state["printers"] if p["id"] == 1)
-        ams = next(a for a in h3c["ams"] if a["id"] == 0)
+        ams = next(a for a in h3c["ams"] if a["id"] == 32)
         occupied = [s["spoolId"] for s in ams["slots"] if s["spoolId"] == 1]
         self.assertEqual(occupied, [1])
         spool = next(s for s in state["spools"] if s["id"] == 1)
         self.assertEqual(spool["printer"], 1)
-        self.assertEqual(spool["amsId"], 0)
+        self.assertEqual(spool["amsId"], 32)
         self.assertEqual(spool["slot"], 3)
+
+    def test_assign_external_forwards_slot_two(self):
+        # "Ext-9" (physical position 9) is the external bypass with assignment
+        # slot index 2. Assigning to it forwards the assignment slot, never the
+        # physical position, so the spool lands on slot 2 of the external unit.
+        self._make_demo()
+        resp = self._post_json("/api/assign", {"spoolId": 1, "printerId": 1, "amsId": 255, "slot": 2})
+        self.assertEqual(resp.status_code, 200)
+        state = self.client.get("/api/state").get_json()
+        h3c = next(p for p in state["printers"] if p["id"] == 1)
+        ext = next(a for a in h3c["ams"] if a["id"] == 255)
+        occupied = [s["spoolId"] for s in ext["slots"] if s["spoolId"] == 1]
+        self.assertEqual(occupied, [1])
+        spool = next(s for s in state["spools"] if s["id"] == 1)
+        self.assertEqual(spool["printer"], 1)
+        self.assertEqual(spool["amsId"], 255)
+        self.assertEqual(spool["slot"], 2)
 
     def test_assign_to_location_updates_spool(self):
         self._make_demo()

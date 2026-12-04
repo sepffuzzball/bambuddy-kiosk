@@ -23,6 +23,28 @@ def _slots(count: int):
     return [{"slot": i, "spoolId": None, "name": None} for i in range(count)]
 
 
+def _rack_slots(count: int):
+    """The rack AMS 3H unit (id 32) carries one tray per hotend (nine on the H3C)."""
+    return [
+        {"slot": i, "position": None, "exists": True, "name": None, "color": None, "spoolId": None}
+        for i in range(count)
+    ]
+
+
+def _external_slots():
+    """The synthetic external unit (id 255) bypass ports, keyed by assignment slot.
+
+    Ext-1 is wire id 255 (slot 1, physical position 1), Ext-6 is wire id 250
+    (slot 5, physical position 6) and Ext-9 is wire id 247 (slot 2, physical
+    position 9). Positions 2 and 4 have no bypass path and are omitted.
+    """
+    return [
+        {"slot": 1, "position": 1, "exists": True, "name": "TPU", "color": "#3de0ff", "spoolId": None},
+        {"slot": 5, "position": 6, "exists": True, "name": "PETG", "color": "#ff3d9a", "spoolId": None},
+        {"slot": 2, "position": 9, "exists": True, "name": "PLA", "color": "#ff3d3d", "spoolId": None},
+    ]
+
+
 def _seed_printers():
     return [
         {
@@ -37,8 +59,8 @@ def _seed_printers():
             # Internal file used by Live.thumbnail(); not consumed by the frontend.
             "illustration": "demo-h3c.svg",
             "ams": [
-                {"id": 0, "name": "AMS 1", "slots": _slots(4)},
-                {"id": 1, "name": "AMS 2", "slots": _slots(4)},
+                {"id": 32, "name": "AMS 3H", "layout": "rack-3h", "slots": _rack_slots(9)},
+                {"id": 255, "name": "External", "layout": "external", "slots": _external_slots()},
             ],
         },
         {

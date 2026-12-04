@@ -2,6 +2,8 @@
 // All dynamic text goes through textContent / attributes; no innerHTML.
 
 import { attachScanner, routeScan, isEditable } from './scan.js';
+import { attachDragPan } from './pan.js';
+import { planUnits, targetableSlots, unitMatches, unitIdFor, displayPosition, slotLabel as unitSlotLabel } from './rack.js';
 
 const POLL_MS = 3000;
 const POLL_ERROR_MS = 6000;
@@ -306,8 +308,16 @@ const find = {
   },
 };
 
-function slotLabel(ams, index) {
-  return `${str(ams.name, 'AMS')} · slot ${index + 1}`;
+function slotLabel(ams, slot, index) {
+  return unitSlotLabel(ams, slot, index);
+}
+
+/** Label for a slot addressed by (printer, amsId, upstream slot value). */
+function slotLabelAt(printer, amsId, value) {
+  const ams = printer?.ams.find((a) => sameId(a.id, amsId));
+  if (!ams) return 'slot';
+  const index = ams.slots.findIndex((s) => sameId(s.slot, value));
+  return index >= 0 ? slotLabel(ams, ams.slots[index], index) : 'slot';
 }
 
 /** Where a spool currently lives. */
@@ -327,7 +337,7 @@ function placement(spool) {
 
 function placementText(pl) {
   if (!pl) return 'Not placed';
-  if (pl.type === 'slot') return `${str(pl.printer.name, 'Printer')} · ${slotLabel(pl.ams, pl.index)}`;
+  if (pl.type === 'slot') return `${str(pl.printer.name, 'Printer')} · ${slotLabel(pl.ams, pl.slot, pl.index)}`;
   if (pl.type === 'location') return str(pl.location.name, 'Bin');
   return pl.text;
 }
@@ -486,46 +496,98 @@ function machineCard(printer) {
         ])),
     h('div', { class: 'ams-list' },
       printer.ams.length
-        ? printer.ams.map((ams) => amsBlock(printer, ams, {
-          onSlot: (slot, index) => onMachineSlot(printer, ams, slot, index),
-        }))
+        ? amsBlocks(printer, {
+          onSlot: (ams, slot, index) => onMachineSlot(printer, ams, slot, index),
+        })
         : h('p', { class: 'no-ams', text: 'No AMS units reported for this printer.' })));
 }
 
-function amsBlock(printer, ams, { onSlot, confirmKey = null, target = false }) {
-  return h('section', { class: `ams${target ? ' is-target' : ''}`, 'data-ams': `${printer.id}::${ams.id}`, 'aria-label': `${str(printer.name, 'Printer')} ${str(ams.name, 'AMS')}` },
-    h('div', { class: 'ams-head' },
-      h('span', { class: 'label ams-name', text: str(ams.name, 'AMS') }),
-      h('span', { class: 'label', text: `${ams.slots.filter((s) => s.spoolId == null && !s.name).length} empty` })),
-    ams.slots.length
-      ? h('div', { class: 'slots' }, ams.slots.map((slot, index) => slotButton(printer, ams, slot, index, {
-        onClick: () => onSlot(slot, index),
-        confirm: confirmKey === slotKey(printer, ams, slot),
-      })))
-      : h('p', { class: 'no-ams', text: 'No slots reported.' }));
+/**
+ * All unit blocks for a printer, shared by the dashboard and both destination
+ * flows. A 3-high rack absorbs the external unit (bypass chips inline); without
+ * a rack the external unit is its own block. onSlot(ams, slot, index) always
+ * receives the effective unit (e.g. ams 255 for a bypass tile) and its real slot.
+ */
+function amsBlocks(printer, { onSlot, confirmKey = null, targetAmsId = null }) {
+  return planUnits(printer.ams).map((unit) => amsBlock(printer, unit, {
+    onSlot, confirmKey, target: unitMatches(unit, targetAmsId),
+  }));
+}
+
+function amsBlock(printer, unit, { onSlot, confirmKey = null, target = false }) {
+  const { ams } = unit;
+  const isRackUnit = unit.kind === 'rack';
+  const tiles = isRackUnit
+    ? unit.cells.map((cell) => {
+      const el = cell.kind === 'missing'
+        ? missingSlot(printer, ams, cell.position)
+        : slotButton(printer, cell.ams, cell.slot, cell.position - 1, {
+          onClick: () => onSlot(cell.ams, cell.slot, cell.position - 1),
+          confirm: confirmKey === slotKey(printer, cell.ams, cell.slot),
+          bypass: cell.kind === 'external',
+        });
+      el.style.gridColumn = `${cell.column} / span 2`;
+      el.style.gridRow = cell.row === 'top' ? '1' : '2';
+      el.dataset.position = String(cell.position);
+      return el;
+    })
+    : ams.slots.map((slot, index) => slotButton(printer, ams, slot, index, {
+      onClick: () => onSlot(ams, slot, index),
+      confirm: confirmKey === slotKey(printer, ams, slot),
+    }));
+  const emptyCount = isRackUnit
+    ? unit.cells.filter((c) => c.kind !== 'missing' && !slotOccupied(c.slot)).length
+    : ams.slots.filter((s) => !slotOccupied(s)).length;
+  return h('section', {
+    class: `ams${isRackUnit ? ' ams-rack' : ''}${target ? ' is-target' : ''}`,
+    'data-ams': `${printer.id}::${ams.id}`,
+    'aria-label': `${str(printer.name, 'Printer')} ${str(ams.name, isRackUnit ? 'Rack' : 'AMS')}`,
+  },
+  h('div', { class: 'ams-head' },
+    h('span', { class: 'label ams-name', text: str(ams.name, isRackUnit ? 'Rack' : 'AMS') }),
+    h('span', { class: 'label', text: `${emptyCount} empty` })),
+  tiles.length
+    ? h('div', { class: isRackUnit ? 'slots rack-grid' : 'slots' }, tiles)
+    : h('p', { class: 'no-ams', text: 'No slots reported.' }));
 }
 
 const slotKey = (printer, ams, slot) => `slot::${printer.id}::${ams.id}::${slot.slot}`;
 const slotOccupied = (slot) => slot.spoolId != null || !!slot.name;
 
-function slotButton(printer, ams, slot, index, { onClick, confirm = false }) {
+function slotButton(printer, ams, slot, index, { onClick, confirm = false, bypass = false }) {
   const spool = slot.spoolId != null ? find.spool(slot.spoolId) : null;
   const name = str(slot.name, spool ? spoolTitle(spool) : '');
   const color = slot.color || spool?.color;
   const empty = !slotOccupied(slot);
   const btn = h('button', {
     type: 'button',
-    class: `slot${empty ? ' is-empty' : ''}${confirm ? ' is-confirm' : ''}`,
+    class: `slot${empty ? ' is-empty' : ''}${confirm ? ' is-confirm' : ''}${bypass ? ' is-bypass' : ''}`,
     'data-key': slotKey(printer, ams, slot),
-    'aria-label': `${str(printer.name, 'Printer')}, ${slotLabel(ams, index)}: ${empty ? 'empty' : name}${confirm ? '. Tap again to replace' : ''}`,
+    'data-ams-id': String(ams.id),
+    'data-slot': String(slot.slot),
+    'aria-label': `${str(printer.name, 'Printer')}, ${slotLabel(ams, slot, index)}: ${empty ? 'empty' : name}${confirm ? '. Tap again to replace' : ''}`,
     onclick: onClick,
   },
   h('span', { class: 'slot-dot', 'aria-hidden': 'true' }),
-  h('span', { class: 'slot-num', text: String(index + 1).padStart(2, '0'), 'aria-hidden': 'true' }),
+  h('span', { class: 'slot-top', 'aria-hidden': 'true' },
+    h('span', { class: 'slot-num', text: String(displayPosition(ams, slot, index)).padStart(2, '0') }),
+    bypass ? h('span', { class: 'slot-ext', text: 'EXT' }) : null),
   h('span', { class: 'slot-name', text: confirm ? 'Tap to replace' : (empty ? 'Empty' : name || 'Loaded'), 'aria-hidden': 'true' }));
   const c = empty ? null : cssColor(color);
   if (c) btn.style.setProperty('--swatch', c);
   return btn;
+}
+
+function missingSlot(printer, rack, position) {
+  return h('button', {
+    type: 'button',
+    class: 'slot is-empty is-missing',
+    disabled: true,
+    'aria-label': `${str(printer.name, 'Printer')}, ${str(rack.name, 'Rack')} · slot ${position}: not reported`,
+  },
+  h('span', { class: 'slot-top', 'aria-hidden': 'true' },
+    h('span', { class: 'slot-num', text: String(position).padStart(2, '0') })),
+  h('span', { class: 'slot-name', text: 'No slot', 'aria-hidden': 'true' }));
 }
 
 function onMachineSlot(printer, ams, slot, index) {
@@ -538,8 +600,26 @@ function onMachineSlot(printer, ams, slot, index) {
 /* ------------------------------------------------------------------ */
 
 const invList = $('#inv-list');
+const locList = $('#loc-list');
 const invSearch = $('#inv-search');
 invSearch.addEventListener('input', () => renderInventory());
+
+// labwc on the Pi can deliver the touchscreen as an emulated mouse; let a mouse
+// drag pan these lists. Native touch, wheel and keyboard scrolling are untouched.
+attachDragPan(invList);
+attachDragPan(locList);
+
+// Polls replace state whenever anything changes (printer progress, temps...).
+// Only rebuild a list when what it displays changed, so a scroll, drag or tap in
+// progress is not disturbed by unrelated printer activity.
+const listSignatures = new WeakMap();
+
+function rebuildIfChanged(container, signature, build) {
+  const sig = JSON.stringify(signature);
+  if (listSignatures.get(container) === sig) return;
+  listSignatures.set(container, sig);
+  rebuild(container, build());
+}
 
 function matches(spool, query) {
   if (!query) return true;
@@ -566,9 +646,10 @@ function spoolRowContent(spool) {
 
 function renderInventory() {
   const countEl = $('#inv-count');
+  const empty = (text) => rebuildIfChanged(invList, ['empty', text], () => h('li', { class: 'empty-row', text }));
   if (!state.data) {
     countEl.textContent = '';
-    rebuild(invList, h('li', { class: 'empty-row', text: state.error ? 'Inventory unavailable while offline.' : 'Loading inventory…' }));
+    empty(state.error ? 'Inventory unavailable while offline.' : 'Loading inventory…');
     return;
   }
   const query = invSearch.value.trim();
@@ -576,35 +657,42 @@ function renderInventory() {
   const list = all.filter((s) => matches(s, query));
   countEl.textContent = query ? `${list.length} of ${all.length}` : String(all.length);
   if (!all.length) {
-    rebuild(invList, h('li', { class: 'empty-row', text: 'No spools yet. Tap “Add spool” to register one.' }));
+    empty('No spools yet. Tap “Add spool” to register one.');
     return;
   }
   if (!list.length) {
-    rebuild(invList, h('li', { class: 'empty-row', text: `No spools match “${query}”.` }));
+    empty(`No spools match “${query}”.`);
     return;
   }
-  rebuild(invList, list.map((spool) => h('li', { class: 'row' },
+  const signature = list.map((spool) => {
+    const pl = placement(spool);
+    return [String(spool.id), spoolTitle(spool), str(spool.color), str(spool.material), placementText(pl), pl?.type || ''];
+  });
+  rebuildIfChanged(invList, ['rows', signature], () => list.map((spool) => h('li', { class: 'row' },
     h('button', { type: 'button', class: 'row-main', 'data-key': `inv::${spool.id}`, onclick: () => openSpoolSheet(spool.id) },
       spoolRowContent(spool)),
     labelButton('spool', spool.id, spoolTitle(spool)))));
 }
 
 function renderLocations() {
-  const listEl = $('#loc-list');
+  const listEl = locList;
   const countEl = $('#loc-count');
+  const empty = (text) => rebuildIfChanged(listEl, ['empty', text], () => h('li', { class: 'empty-row', text }));
   if (!state.data) {
     countEl.textContent = '';
-    rebuild(listEl, h('li', { class: 'empty-row', text: state.error ? 'Locations unavailable while offline.' : 'Loading locations…' }));
+    empty(state.error ? 'Locations unavailable while offline.' : 'Loading locations…');
     return;
   }
   const locs = [...state.data.locations].sort((a, b) => str(a.name).localeCompare(str(b.name), undefined, { numeric: true }));
   countEl.textContent = String(locs.length);
   if (!locs.length) {
-    rebuild(listEl, h('li', { class: 'empty-row', text: 'No storage locations are configured on the server.' }));
+    empty('No storage locations are configured on the server.');
     return;
   }
-  rebuild(listEl, locs.map((loc) => {
-    const n = spoolsIn(loc).length;
+  const counts = new Map(locs.map((loc) => [loc, spoolsIn(loc).length]));
+  const signature = locs.map((loc) => [String(loc.id), str(loc.name, 'Unnamed bin'), counts.get(loc)]);
+  rebuildIfChanged(listEl, ['rows', signature], () => locs.map((loc) => {
+    const n = counts.get(loc);
     return h('li', { class: 'row' },
       h('button', { type: 'button', class: 'row-main', 'data-key': `loc::${loc.id}`, onclick: () => openLocationSheet(loc.id) },
         h('span', { class: 'bin-icon', 'aria-hidden': 'true' }),
@@ -835,8 +923,9 @@ function destinationPicker({ getSpool, onDone }) {
     st.amsId = amsId;
     st.confirm = null;
     renderSheet();
+    const blockId = amsId != null ? unitIdFor(find.printer(printerId)?.ams, amsId) : null;
     const target = amsId != null
-      ? sheetBody.querySelector(`[data-ams="${CSS.escape(`${printerId}::${amsId}`)}"]`)
+      ? sheetBody.querySelector(`[data-ams="${CSS.escape(`${printerId}::${blockId}`)}"]`)
       : sheetBody.querySelector('.dest-slots');
     if (target) target.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
   }
@@ -874,7 +963,7 @@ function destinationPicker({ getSpool, onDone }) {
       return;
     }
     assign({ spoolId: spool.id, printerId: printer.id, amsId: ams.id, slot: slot.slot },
-      `${str(printer.name, 'printer')} · ${slotLabel(ams, index)}`);
+      `${str(printer.name, 'printer')} · ${slotLabel(ams, slot, index)}`);
   }
 
   function tapLocation(loc) {
@@ -922,7 +1011,7 @@ function destinationPicker({ getSpool, onDone }) {
       h('h3', { class: 'label section-title', text: 'Load into a printer' }),
       printers.length
         ? h('div', { class: 'dest-printers', role: 'group', 'aria-label': 'Printers' }, printers.map((p) => {
-          const empty = p.ams.reduce((n, a) => n + a.slots.filter((s) => !slotOccupied(s)).length, 0);
+          const empty = targetableSlots(p.ams).filter((t) => !slotOccupied(t.slot)).length;
           return h('button', {
             type: 'button', class: 'tile', 'aria-pressed': sameId(p.id, st.printerId) ? 'true' : 'false',
             'data-key': `dest-printer::${p.id}`, disabled: st.busy, onclick: () => selectPrinter(p.id),
@@ -934,11 +1023,11 @@ function destinationPicker({ getSpool, onDone }) {
       selected
         ? h('div', { class: 'dest-slots' },
           selected.ams.length
-            ? selected.ams.map((ams) => amsBlock(selected, ams, {
-              onSlot: (slot, index) => tapSlot(selected, ams, slot, index),
+            ? amsBlocks(selected, {
+              onSlot: (ams, slot, index) => tapSlot(selected, ams, slot, index),
               confirmKey: st.confirm,
-              target: st.amsId != null && sameId(ams.id, st.amsId),
-            }))
+              targetAmsId: st.amsId,
+            })
             : h('p', { class: 'no-ams', text: 'This printer reports no AMS units.' }))
         : printers.length > 1 ? h('p', { class: 'hint', text: 'Choose a printer to see its slots.' }) : null);
     const locs = state.data.locations;
@@ -1058,13 +1147,13 @@ function openTargetSheet({ printerId, amsId = null, slot = null }) {
     if (st.busy || !st.slot) return;
     const target = { printerId: st.printerId, ...st.slot };
     const printer = find.printer(target.printerId);
-    const ams = printer?.ams.find((a) => sameId(a.id, target.amsId));
+    const where = slotLabelAt(printer, target.amsId, target.value);
     st.busy = true;
     picker.setBusy(true);
     renderSheet();
     try {
       await api('/api/assign', { method: 'POST', body: { spoolId, printerId: target.printerId, amsId: target.amsId, slot: target.value } });
-      toast(`${spoolTitle(spool || find.spool(spoolId))} → ${str(printer?.name, 'printer')} · ${ams ? slotLabel(ams, target.index) : 'slot'}`, 'ok');
+      toast(`${spoolTitle(spool || find.spool(spoolId))} → ${str(printer?.name, 'printer')} · ${where}`, 'ok');
       refreshSoon();
       st.busy = false;
       closeSheet({ force: true });
@@ -1093,15 +1182,15 @@ function openTargetSheet({ printerId, amsId = null, slot = null }) {
           scanHint('Tap the slot to load, then pick or scan a spool.'),
           h('div', { class: 'dest-slots', style: 'margin-top:12px' },
             printer.ams.length
-              ? printer.ams.map((ams) => amsBlock(printer, ams, {
-                target: st.amsId != null && sameId(ams.id, st.amsId),
-                onSlot: (slot, index) => {
+              ? amsBlocks(printer, {
+                targetAmsId: st.amsId,
+                onSlot: (ams, slot, index) => {
                   if (st.busy) return;
                   st.slot = { amsId: ams.id, value: slot.slot, index };
                   sheetBody.scrollTop = 0;
                   renderSheet();
                 },
-              }))
+              })
               : h('p', { class: 'no-ams', text: 'This printer reports no AMS units.' })),
         ];
       }
@@ -1112,7 +1201,7 @@ function openTargetSheet({ printerId, amsId = null, slot = null }) {
         h('div', { class: 'summary' },
           h('span', { class: 'bin-icon', 'aria-hidden': 'true' }),
           h('div', { class: 'summary-text' },
-            h('div', { class: 'summary-title', text: `${str(printer.name, 'Printer')} · ${ams ? slotLabel(ams, st.slot.index) : 'slot'}` }),
+            h('div', { class: 'summary-title', text: `${str(printer.name, 'Printer')} · ${slotLabelAt(printer, st.slot.amsId, st.slot.value)}` }),
             h('div', { class: 'summary-sub', text: occupant ? `Currently ${occupant} — it will be replaced` : 'Slot is empty' })),
           h('button', { type: 'button', class: 'btn btn-sm', disabled: st.busy, text: 'Change slot', onclick: () => { if (st.busy) return; st.slot = null; renderSheet(); } })),
         h('div', { style: 'height:12px' }),
