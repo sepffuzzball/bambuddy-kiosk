@@ -8,8 +8,8 @@ Exposes a Flask app (``label_agent:app``) with a single endpoint:
 
 The endpoint renders a 320x240 1-bit PNG containing a QR code for
 ``bambuddy-kiosk:{kind}:{id}`` plus bounded human-readable text, then hands it to
-the niimprintx CLI (USB serial, B1, density 5) without conflating transport
-failures with successes.
+the configured print driver (the legacy niimprintx CLI, or the opt-in Niimblue
+USB B1 CLI) without conflating transport failures with successes.
 
 Security posture:
   * Auth is required and fails closed. The bearer token is compared in constant
@@ -65,6 +65,19 @@ MODEL_FLAG = "b1"
 CONNECTION_FLAG = "usb"
 DENSITY_FLAG = "5"                 # niimprintx density 1-5; fixed at 5 per spec
 
+# Print driver selection. Unset (or 'niimprintx') keeps the legacy niimprintx
+# driver exactly as before; 'niimblue' opts into the Niimblue USB B1 CLI. Any
+# other value fails with a fixed configuration error.
+DEFAULT_DRIVER = "niimprintx"
+VALID_DRIVERS = ("niimprintx", "niimblue")
+
+# Niimblue invocation (opt-in via LABEL_DRIVER=niimblue). The label paper size
+# is fixed at the rendering resolution (320x240), so they are always in sync.
+NIIMBLUE_PRINT_TASK = "B1"
+NIIMBLUE_PRINT_DIRECTION = "top"
+NIIMBLUE_LABEL_WIDTH = str(IMAGE_WIDTH)    # "320"
+NIIMBLUE_LABEL_HEIGHT = str(IMAGE_HEIGHT)  # "240"
+
 # Sanitized, fixed HTTP error messages. Raw driver output and Python exception
 # text are never echoed to the client, so no secrets embedded in those strings
 # can leak into the API response.
@@ -75,6 +88,7 @@ ERR_RENDER = "render failed"
 ERR_TIMEOUT = "print timed out"
 ERR_PRINT = "print failed"
 ERR_BUSY = "printer busy"
+ERR_DRIVER = "LABEL_DRIVER must be 'niimprintx' or 'niimblue'"
 
 # ---------------------------------------------------------------------------
 # Flask app
@@ -257,8 +271,23 @@ def render_label_png(kind: str, ident: int, name: str) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# niimprintx invocation
+# print driver invocation
 # ---------------------------------------------------------------------------
+
+def _label_driver() -> str:
+    """Return the configured print driver, validating ``LABEL_DRIVER``.
+
+    Unset or empty means the legacy niimprintx driver, so existing installs are
+    unaffected. Any value other than ``niimprintx`` or ``niimblue`` fails with a
+    fixed configuration error (no raw value is echoed).
+    """
+    configured = os.environ.get("LABEL_DRIVER", "").strip()
+    if not configured:
+        return DEFAULT_DRIVER
+    if configured not in VALID_DRIVERS:
+        raise RuntimeError(ERR_DRIVER)
+    return configured
+
 
 def _niimprint_argv(image_path: str) -> list[str]:
     """Build the fixed argv used to invoke the niimprintx CLI.
@@ -286,6 +315,48 @@ def _niimprint_argv(image_path: str) -> list[str]:
     ]
 
 
+def _niimblue_argv(image_path: str) -> list[str]:
+    """Build the fixed argv used to invoke the Niimblue USB B1 CLI.
+
+    ``NIIMBLUE_CLI print --transport serial --address DEVICE --print-task B1
+    --print-direction top --label-width 320 --label-height 240 FILE``
+
+    ``NIIMBLUE_CLI`` must be an absolute path to the niimblue CLI and the device
+    must be a stable serial device path, matching the legacy validation style.
+    """
+    cli = os.environ.get("NIIMBLUE_CLI", "")
+    if not cli or not os.path.isabs(cli):
+        raise RuntimeError("NIIMBLUE_CLI must be an absolute path to the niimblue CLI")
+
+    device = os.environ.get("NIIMBOT_DEVICE", "")
+    if not device:
+        raise RuntimeError("NIIMBOT_DEVICE must be set to a stable serial device path")
+
+    return [
+        cli,
+        "print",
+        "--transport", "serial",
+        "--address", device,
+        "--print-task", NIIMBLUE_PRINT_TASK,
+        "--print-direction", NIIMBLUE_PRINT_DIRECTION,
+        "--label-width", NIIMBLUE_LABEL_WIDTH,
+        "--label-height", NIIMBLUE_LABEL_HEIGHT,
+        image_path,
+    ]
+
+
+def _print_argv(image_path: str) -> list[str]:
+    """Build the argv for the configured print driver.
+
+    Dispatches on ``LABEL_DRIVER``; an unsupported value raises a fixed
+    :class:`RuntimeError` configuration error.
+    """
+    driver = _label_driver()
+    if driver == "niimblue":
+        return _niimblue_argv(image_path)
+    return _niimprint_argv(image_path)
+
+
 def _print_timeout() -> int:
     """Return the configured print timeout, clamped to the sane 1..60 second range."""
     configured = os.environ.get("LABEL_AGENT_PRINT_TIMEOUT", "")
@@ -299,16 +370,26 @@ def _print_timeout() -> int:
 
 
 def _print_label(png_bytes: bytes) -> None:
-    """Write ``png_bytes`` to a secure temp file and run niimprintx once.
+    """Write ``png_bytes`` to a secure temp file and run the driver once.
+
+    The configured print driver is selected by ``LABEL_DRIVER`` (see
+    :func:`_label_driver`); an unsupported value or a bad driver path/device
+    config fails with a fixed configuration error before any device access.
 
     The lock is acquired non-blocking: if another print is already in flight a
     :class:`PrinterBusy` is raised immediately rather than waiting behind a
     potentially long job. Raises on any failure (non-zero exit, timeout, or unable
     to launch) and never returns normally unless the subprocess exited 0.
     """
-    script = os.environ.get("NIIMPRINT_PATH", "")
-    if not script or not os.path.isabs(script):
-        raise RuntimeError("NIIMPRINT_PATH must be an absolute path to the niimprintx CLI script")
+    driver = _label_driver()
+    if driver == "niimblue":
+        cli = os.environ.get("NIIMBLUE_CLI", "")
+        if not cli or not os.path.isabs(cli):
+            raise RuntimeError("NIIMBLUE_CLI must be an absolute path to the niimblue CLI")
+    else:
+        script = os.environ.get("NIIMPRINT_PATH", "")
+        if not script or not os.path.isabs(script):
+            raise RuntimeError("NIIMPRINT_PATH must be an absolute path to the niimprintx CLI script")
     device = os.environ.get("NIIMBOT_DEVICE", "")
     if not device:
         raise RuntimeError("NIIMBOT_DEVICE must be set to a stable serial device path")
@@ -326,7 +407,7 @@ def _print_label(png_bytes: bytes) -> None:
         if not _PRINT_LOCK.acquire(blocking=False):
             raise PrinterBusy()
         try:
-            argv = _niimprint_argv(image_path)
+            argv = _print_argv(image_path)
             result = subprocess.run(
                 argv,
                 stdout=subprocess.DEVNULL,
@@ -336,7 +417,7 @@ def _print_label(png_bytes: bytes) -> None:
                 check=False,
             )
             if result.returncode != 0:
-                raise RuntimeError(f"niimprintx exited {result.returncode}")
+                raise RuntimeError(f"driver exited {result.returncode}")
         finally:
             _PRINT_LOCK.release()
     finally:

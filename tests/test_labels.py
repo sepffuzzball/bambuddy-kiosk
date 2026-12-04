@@ -47,6 +47,10 @@ class LabelAgentAuthTests(unittest.TestCase):
             "LABEL_AGENT_TOKEN": "secret-token",
             "NIIMPRINT_PATH": "/opt/niimprint/niimprint.py",
             "NIIMBOT_DEVICE": "/dev/ttyACM0",
+            # Explicitly empty so the suite never inherits a LABEL_DRIVER from the
+            # shell that runs it (e.g. LABEL_DRIVER=niimblue); this forces the
+            # default legacy niimprintx driver for these tests.
+            "LABEL_DRIVER": "",
         }
         self.env_patch = mock.patch.dict(os.environ, self.env)
         self.env_patch.start()
@@ -102,6 +106,10 @@ class LabelAgentPayloadTests(unittest.TestCase):
             "LABEL_AGENT_TOKEN": "secret-token",
             "NIIMPRINT_PATH": "/opt/niimprint/niimprint.py",
             "NIIMBOT_DEVICE": "/dev/ttyACM0",
+            # Explicitly empty so the suite never inherits a LABEL_DRIVER from the
+            # shell that runs it (e.g. LABEL_DRIVER=niimblue); this forces the
+            # default legacy niimprintx driver for these tests.
+            "LABEL_DRIVER": "",
         }
         self.env_patch = mock.patch.dict(os.environ, self.env)
         self.env_patch.start()
@@ -181,6 +189,10 @@ class LabelAgentPrintTests(unittest.TestCase):
             "LABEL_AGENT_TOKEN": "secret-token",
             "NIIMPRINT_PATH": "/opt/niimprint/niimprint.py",
             "NIIMBOT_DEVICE": "/dev/ttyACM0",
+            # Explicitly empty so the suite never inherits a LABEL_DRIVER from the
+            # shell that runs it (e.g. LABEL_DRIVER=niimblue); this forces the
+            # default legacy niimprintx driver for these tests.
+            "LABEL_DRIVER": "",
         }
         self.env_patch = mock.patch.dict(os.environ, self.env)
         self.env_patch.start()
@@ -233,6 +245,82 @@ class LabelAgentPrintTests(unittest.TestCase):
         argv = run.call_args.args[0]
         self.assertEqual(argv[0], "/opt/venv/bin/python")
         self.assertEqual(argv[1], "/opt/niimprint/niimprint.py")
+
+    def test_default_driver_is_legacy_niimprintx(self):
+        # With LABEL_DRIVER unset the agent must keep the legacy niimprintx
+        # behavior: resolve to the default niimprintx driver and emit the exact
+        # legacy argv, so existing installs are unaffected.
+        with mock.patch.dict(os.environ, {"LABEL_DRIVER": ""}):
+            self.assertEqual(agent._label_driver(), agent.DEFAULT_DRIVER)
+            self.assertEqual(agent._label_driver(), "niimprintx")
+            with mock.patch("label_agent.subprocess.run", return_value=_FakeCompletedProcess(0)) as run:
+                self._post({"kind": "spool", "id": 1, "name": "N"})
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[0], os.sys.executable)
+            self.assertEqual(argv[1], "/opt/niimprint/niimprint.py")
+            self.assertEqual(argv[2:5], ["-m", "b1", "-c"])
+            self.assertEqual(argv[5:7], ["usb", "-a"])
+            self.assertEqual(argv[7], "/dev/ttyACM0")
+            self.assertEqual(argv[8:10], ["-i", self._image_path_from_argv(argv)])
+            self.assertEqual(argv[10:], ["-d", "5"])
+
+    def test_niimblue_driver_resolves_when_requested(self):
+        with mock.patch.dict(os.environ, {"LABEL_DRIVER": "niimblue"}):
+            self.assertEqual(agent._label_driver(), "niimblue")
+
+    def test_niimblue_argv_uses_expected_args_and_dimensions(self):
+        # The Niimblue CLI must be invoked with an argv list (no shell) and the
+        # exact fixed arguments, including the 320x240 label dimensions.
+        with mock.patch.dict(
+            os.environ,
+            {"LABEL_DRIVER": "niimblue", "NIIMBLUE_CLI": "/opt/niimblue/niimblue-cli"},
+        ):
+            with mock.patch("label_agent.subprocess.run", return_value=_FakeCompletedProcess(0)) as run:
+                response = self._post({"kind": "spool", "id": 1, "name": "N"})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(run.called)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[0], "/opt/niimblue/niimblue-cli")
+        self.assertEqual(argv[1:14], [
+            "print", "--transport", "serial", "--address",
+            "/dev/ttyACM0", "--print-task", "B1",
+            "--print-direction", "top", "--label-width",
+            str(agent.IMAGE_WIDTH), "--label-height",
+            str(agent.IMAGE_HEIGHT),
+        ])
+        # The last positional argument is the rendered PNG temp file.
+        self.assertEqual(len(argv), 15)
+        self.assertEqual(os.path.basename(argv[14]), "label.png")
+        # Dimensions must be the fixed rendering resolution (320x240).
+        self.assertEqual(argv[11], "320")
+        self.assertEqual(argv[13], "240")
+
+    def test_niimblue_requires_absolute_cli_path(self):
+        with mock.patch.dict(
+            os.environ,
+            {"LABEL_DRIVER": "niimblue", "NIIMBLUE_CLI": "niimblue-cli"},
+        ):
+            with self.assertRaises(RuntimeError):
+                agent._print_label(b"\x89PNG")
+
+    def test_unsupported_driver_raises_fixed_config_error(self):
+        # An unsupported LABEL_DRIVER must fail with the fixed configuration
+        # error, never a raw value leaked to the client.
+        with mock.patch.dict(os.environ, {"LABEL_DRIVER": "cups"}):
+            with self.assertRaises(RuntimeError) as ctx:
+                agent._print_label(b"\x89PNG")
+        self.assertEqual(str(ctx.exception), agent.ERR_DRIVER)
+
+    def test_unsupported_driver_reports_fixed_502(self):
+        with mock.patch.dict(os.environ, {"LABEL_DRIVER": "cups"}):
+            with mock.patch("label_agent.subprocess.run", return_value=_FakeCompletedProcess(0)):
+                response = self._post({"kind": "spool", "id": 1, "name": "N"})
+        self.assertEqual(response.status_code, 502)
+        payload = response.get_json()
+        self.assertEqual(payload["status"], "error")
+        self.assertEqual(payload["error"], agent.ERR_PRINT)
+        # The fixed message must not echo the unsupported value.
+        self.assertNotIn("cups", payload["error"])
 
     def test_run_passed_timeout_and_devnull(self):
         with mock.patch("label_agent.subprocess.run", return_value=_FakeCompletedProcess(0)) as run:
@@ -369,9 +457,11 @@ class LabelAgentRenderTests(unittest.TestCase):
 
     def test_temperature_exception_propagates_for_bad_config(self):
         # A missing NIIMPRINT_PATH must be reported as a failure, never success.
+        # LABEL_DRIVER is pinned empty so this exercises the legacy niimprintx
+        # config check even when the shell that runs the suite set it to niimblue.
         with mock.patch.dict(
             os.environ,
-            {"NIIMPRINT_PATH": "", "NIIMBOT_DEVICE": "/dev/ttyACM0"},
+            {"NIIMPRINT_PATH": "", "NIIMBOT_DEVICE": "/dev/ttyACM0", "LABEL_DRIVER": ""},
             clear=False,
         ):
             with self.assertRaises(RuntimeError):

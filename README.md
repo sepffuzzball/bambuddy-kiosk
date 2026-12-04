@@ -7,6 +7,10 @@ Niimbot B1 label-printing agent. Two deployments are supported:
 - **Remote Docker**: the Flask app is containerized; the print agent may be
   elsewhere.
 
+The label print backend is selectable via `LABEL_DRIVER`: the legacy pinned
+niimprintx CLI (default) or the recommended Niimblue Node CLI - see the print
+driver sections below.
+
 ## Plan / architecture
 
 ```
@@ -14,7 +18,7 @@ Niimbot B1 label-printing agent. Two deployments are supported:
                                                        |
                                                        +--> BAMBUddy backend (BAMBUDDY_URL)
                                                        +--> label_agent (127.0.0.1:9111)
-                                                              +--> niimprintx CLI -> Niimbot B1 (USB 3513:0002)
+                                                              +--> print driver CLI (LABEL_DRIVER) -> Niimbot B1 (USB 3513:0002)
 ```
 
 The kiosk app serves the facade (`web/`) and exposes `/health` plus the `/api/*`
@@ -101,7 +105,9 @@ Loaded from `/etc/bambuddy-label-agent.env` (see `deploy/label-agent.env.example
 | Variable | Meaning |
 |---|---|
 | `LABEL_AGENT_TOKEN` | Same shared secret; protects `POST /print` (fails closed). |
-| `NIIMPRINT_PATH` | Absolute path to the niimprintx CLI entry. |
+| `LABEL_DRIVER` | Print backend: `niimprintx` (legacy, default) or `niimblue` (recommended). |
+| `NIIMPRINT_PATH` | Absolute path to the niimprintx CLI entry (legacy `niimprintx` only). |
+| `NIIMBLUE_CLI` | Absolute path to the niimblue CLI entry (`LABEL_DRIVER=niimblue` only). |
 | `NIIMBOT_DEVICE` | Stable serial path, e.g. `/dev/serial/by-id/...`. |
 | `NIIMPRINT_PYTHON` | Optional; interpreter for the driver venv (default `sys.executable`). |
 
@@ -115,7 +121,56 @@ label_agent unit already sets `PYTHONPATH=/opt/bambuddy-kiosk`, so vendoring the
 `niimprint` package at `/opt/bambuddy-kiosk/niimprint` and setting
 `NIIMPRINT_PATH=/opt/bambuddy-kiosk/niimprint` requires no unit change.
 
-## Print driver (niimprintx) - pinned
+## Print driver (Niimblue Node CLI) - recommended
+
+The Niimblue USB B1 CLI is the recommended backend (see `LABEL_DRIVER` above). It
+is an npm package, so it needs a system Node.js plus the node-gyp build toolchain;
+it is documented separately from the legacy niimprintx driver below.
+
+Verified on Pi Debian arm64 with system **Node v20.19.2 / npm 9.2.0**. That is
+the hardware-tested baseline; any maintained Node **LTS** also works for fresh
+installs - Node 24 is **not** required by this CLI.
+
+0. Install a system Node.js and the node-gyp toolchain (a C++ compiler and
+   Python 3). The label_agent unit runs with `ProtectHome=true` and a bare system
+   `PATH`, so an nvm-managed Node under `$HOME` is neither visible nor on `PATH`;
+   install Node system-wide (NodeSource or a tarball under `/usr/local`) so
+   `node` resolves for the service:
+
+```sh
+sudo apt install -y build-essential python3        # node-gyp needs a compiler + python
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+sudo apt install -y nodejs
+node --version && npm --version                     # system node, not $HOME/.nvm
+```
+
+1. Install the package. Run as root, or pre-create/chown the prefix to a user the
+   agent can read (root-owned is fine; the service only needs read/execute):
+
+```sh
+sudo npm install --prefix /opt/bambuddy-niimblue @mmote/niimblue-node@1.4.1
+```
+
+2. Configure the label_agent env (table above): set `LABEL_DRIVER=niimblue`, an
+   absolute `NIIMBLUE_CLI` and a stable `NIIMBOT_DEVICE`:
+
+```env
+LABEL_DRIVER=niimblue
+NIIMBLUE_CLI=/opt/bambuddy-niimblue/node_modules/.bin/niimblue-cli
+NIIMBOT_DEVICE=/dev/serial/by-id/...
+```
+
+The agent invokes `NIIMBLUE_CLI print --transport serial --address <DEVICE>
+--print-task B1 --print-direction top --label-width 320 --label-height 240
+<FILE>`. 320x240 matches the rendered image and stays under the B1 384 px max
+width. As with the legacy driver, the CLI only reports that a print was **sent**;
+it does not confirm the paper ejected, so acceptance is a manual check including
+a visible QR rescan (see First test print and acceptance).
+
+## Print driver (niimprintx) - pinned (legacy, optional)
+
+This is the default `LABEL_DRIVER` and remains supported, but Niimblue above is
+recommended for new installs.
 
 Clone **`https://github.com/niimbot/niimprintx.git`** and pin to commit
 **`be39f68c16a5a7dc1b09bb173700d0ee1ec9cb66`**. The driver targets Python ~3.11,
@@ -294,9 +349,15 @@ and loaded. The scanner must send characters plus Enter.
    `location:` and `ams:` codes and confirm the matching target action appears.
 4. Trigger a print: tap **Reprint label** on a spool/location, or complete the
    Add-spool wizard. The facade POSTs `/api/labels`; the label_agent renders a
-   320x240 QR label and runs the pinned CLI. The driver reports **sent**; the B1
+   320x240 QR label and runs the configured print driver (`LABEL_DRIVER` -
+   legacy niimprintx or Niimblue). The driver reports **sent**; the B1
    physically ejects a label - a manual check (the driver does not confirm it).
-5. Failure path: unplug the printer and retry. Expect a clear error and no label.
+5. Rescan the ejected label with the HID wedge: it must visibly scan and open the
+   matching spool/location target on the kiosk. This visible QR rescan is the
+   real acceptance that the printed label encodes the right target, since the
+   driver only reports **sent**. If it does not rescan, the label is bad - do
+   not pass it.
+6. Failure path: unplug the printer and retry. Expect a clear error and no label.
 
 ## Tests
 
