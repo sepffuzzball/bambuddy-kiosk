@@ -1,0 +1,21 @@
+// polkit rule: let the "bambuddy" account start the kiosk root action units
+// (bambuddy-kiosk-action@<verb>.service) and nothing else. Anything not
+// matching falls through to the distro defaults; install as
+// /etc/polkit-1/rules.d/50-bambuddy-kiosk-actions.rules.
+polkit.addRule(function(action, subject) {
+    if (action.id !== "org.freedesktop.systemd1.manage-units") {
+        return;
+    }
+    if (subject.user !== "bambuddy") {
+        return;
+    }
+    var unit = action.lookup("unit");
+    var verb = action.lookup("verb");
+    if (!/^bambuddy-kiosk-action@(poweroff|reboot|app-stop|app-restart)\.service$/.test(unit)) {
+        return;
+    }
+    if (verb !== "start") {
+        return;
+    }
+    return polkit.Result.YES;
+});

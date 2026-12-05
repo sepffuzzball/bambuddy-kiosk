@@ -23,8 +23,9 @@ driver sections below.
 
 The kiosk app serves the facade (`web/`) and exposes `/health` plus the `/api/*`
 routes the frontend uses: `/api/state`, `/api/scan`, `/api/assign`,
-`/api/spools`, and `/api/labels`. It proxies data calls to BAMBUddy and print
-jobs to the label_agent; it never drives the printer itself.
+`/api/spools`, `/api/labels`, and (opt-in) `/api/system[/<action>]`. It proxies
+data calls to BAMBUddy and print jobs to the label_agent; it never drives the
+printer itself.
 
 ## Components and interfaces
 
@@ -75,9 +76,44 @@ KIOSK_DEMO=0
 | `LABEL_AGENT_TOKEN` | Shared secret used to call the label_agent. |
 | `PRINTER_IDS` | Optional comma-separated numeric printer IDs (`1,2`). |
 | `KIOSK_DEMO` | `0` default (live data). Set `1` to enable demo data. |
+| `KIOSK_SYSTEM_ACTIONS` | `0` default. Set `1` on the native Pi install to enable the Settings modal's Shutdown / Reboot / Shutdown App / Restart App actions (see [System actions](#system-actions)). Meaningless under Docker - leave it `0`. |
 
 The kiosk `GET /health` reports `demo`, `bambuddy_url`, `label_agent_url`,
 `printer_ids` from these variables.
+
+### System actions
+
+Optional, opt-in: the kiosk Settings modal can shut down or reboot the Pi and
+stop or restart the kiosk app. Gated by `KIOSK_SYSTEM_ACTIONS=1` **and** the
+request originating from the Pi itself (loopback `127.0.0.1`/`::1`) - a remote
+browser on the LAN never triggers them.
+
+The kiosk service runs unprivileged as `bambuddy` with `NoNewPrivileges=true`,
+so it cannot call sudo. Privileged work instead goes through a root systemd
+template unit started over D-Bus, authorised by a narrow polkit rule that lets
+`bambuddy` start exactly `bambuddy-kiosk-action@{poweroff,reboot,app-stop,app-restart}.service`
+- nothing else, and no stop/restart of other units.
+
+Native Pi install (the script ships in the repo; no extra install step for it):
+
+```sh
+sudo cp deploy/bambuddy-kiosk-action@.service /etc/systemd/system/
+sudo cp deploy/50-bambuddy-kiosk-actions.rules /etc/polkit-1/rules.d/
+sudo systemctl daemon-reload
+# then set KIOSK_SYSTEM_ACTIONS=1 in /etc/bambuddy-kiosk.env and restart:
+sudo systemctl restart bambuddy-kiosk
+```
+
+What each action does (`POST /api/system/<action>`, empty JSON `{}` body):
+
+| Action | Effect |
+|---|---|
+| `poweroff` | Shuts the Pi down (`systemctl poweroff`). |
+| `reboot` | Reboots the Pi (`systemctl reboot`). |
+| `app-restart` | Restarts the `bambuddy-kiosk` service; the kiosk page reloads itself once the app is back. |
+| `app-stop` | **Shutdown App**: closes only the kiosk Chromium window (matched on its `--user-data-dir=...bambuddy-kiosk/chromium` argument). All services keep running and the Pi drops to the plain desktop. |
+
+The API reports availability via `GET /api/system` -> `{"actions": true|false}`.
 
 ### BAMBUddy integration and scope
 

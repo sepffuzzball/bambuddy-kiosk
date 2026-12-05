@@ -1,0 +1,7 @@
+[Unit]
+Description=BAMBUddy kiosk system action %i
+Documentation=file:/opt/bambuddy-kiosk/README.md
+
+[Service]
+Type=oneshot
+ExecStart=/opt/bambuddy-kiosk/deploy/bambuddy-kiosk-action %i

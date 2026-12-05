@@ -6,6 +6,10 @@ import { attachGlobalDragPan } from './pan.js';
 import {
   planUnits, targetableSlots, unitMatches, unitIdFor, displayPosition, cellChoices, choicesFor, slotLabel as unitSlotLabel,
 } from './rack.js';
+import { THEMES, applyTheme, currentTheme } from './themes.js';
+import {
+  SYSTEM_ACTIONS, HEALTH_INTERVAL_MS, confirmGate, healthWatch,
+} from './system.js';
 
 const POLL_MS = 3000;
 const POLL_ERROR_MS = 6000;
@@ -409,6 +413,7 @@ function setView(view) {
 }
 
 $('#add-spool').addEventListener('click', () => openWizard());
+$('#open-settings').addEventListener('click', () => openSettings());
 
 /* ------------------------------------------------------------------ */
 /* Machines view                                                       */
@@ -865,6 +870,7 @@ function renderSheet() {
   if (!current) return;
   sheetTitle.textContent = current.title();
   sheetEl.classList.toggle('is-compact', !!current.compact);
+  sheetEl.classList.toggle('is-settings', !!current.settings);
   const steps = current.steps ? current.steps() : null;
   if (steps) {
     rebuild(sheetSteps, steps.labels.map((label, i) => {
@@ -1778,6 +1784,210 @@ function openWizard() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Settings: theme + system actions                                    */
+/* ------------------------------------------------------------------ */
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  power: [['path', { d: 'M12 3v8' }], ['path', { d: 'M6.34 6.34a8 8 0 1 0 11.32 0' }]],
+  reboot: [['path', { d: 'M20 12a8 8 0 1 1-8-8c2.2 0 4.3 0.9 5.9 2.4L20 8' }], ['path', { d: 'M20 3v5h-5' }]],
+  exit: [
+    ['rect', { x: '3', y: '4', width: '18', height: '16', rx: '2' }],
+    ['path', { d: 'M3 8.5h18' }],
+    ['path', { d: 'M9.5 11.5l5 5M14.5 11.5l-5 5' }],
+  ],
+  restart: [
+    ['path', { d: 'M4 12a8 8 0 0 1 14-5.3L20 8' }],
+    ['path', { d: 'M20 3v5h-5' }],
+    ['path', { d: 'M20 12a8 8 0 0 1-14 5.3L4 16' }],
+    ['path', { d: 'M4 21v-5h5' }],
+  ],
+};
+
+/** Inline stroke icon from the static ICONS table (no markup parsing). */
+function svgIcon(name) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  for (const [tag, attrs] of ICONS[name] || []) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.append(node);
+  }
+  return svg;
+}
+
+function openSettings() {
+  const gate = confirmGate();
+  // avail: 'loading' | 'yes' | 'no' | 'error'
+  const st = { avail: 'loading', error: '', timer: 0 };
+
+  async function loadAvailability() {
+    try {
+      const res = await api('/api/system');
+      st.avail = res && res.actions === true ? 'yes' : 'no';
+    } catch {
+      st.avail = 'error';
+    }
+    if (current === ctrl) renderSheet();
+  }
+
+  function rerenderLater() {
+    clearTimeout(st.timer);
+    const wait = gate.remaining(Date.now());
+    if (wait > 0) st.timer = setTimeout(() => { if (current === ctrl) renderSheet(); }, wait + 30);
+  }
+
+  function tap(action) {
+    if (st.avail !== 'yes') return;
+    const result = gate.tap(action.id, Date.now());
+    if (result === 'busy') return;
+    st.error = '';
+    if (result === 'send') send(action);
+    else {
+      rerenderLater();
+      renderSheet();
+    }
+  }
+
+  async function send(action) {
+    clearTimeout(st.timer);
+    renderSheet();
+    try {
+      await api(`/api/system/${encodeURIComponent(action.id)}`, { method: 'POST', body: {} });
+    } catch (err) {
+      gate.done();
+      st.error = `${action.label} failed: ${err.message}`;
+      if (current === ctrl) renderSheet();
+      return;
+    }
+    gate.done();
+    closeSheet({ force: true });
+    showSystemOverlay(action);
+  }
+
+  function message() {
+    if (st.error) return st.error;
+    if (st.avail === 'loading') return 'Checking power controls...';
+    if (st.avail === 'no') return 'Power controls are only available on the kiosk itself';
+    if (st.avail === 'error') return 'Power controls are unavailable right now';
+    return 'Tap a button twice to confirm.';
+  }
+
+  const ctrl = {
+    title: () => 'Settings',
+    mode: 'idle',
+    inWizard: false,
+    live: false,
+    compact: true,
+    settings: true,
+    dismissible: true,
+    get busy() { return !!gate.busy; },
+    body() {
+      const select = h('select', {
+        class: 'select',
+        id: 'theme-select',
+        'data-key': 'theme',
+        onchange: (e) => applyTheme(e.target.value),
+      }, THEMES.map((t) => h('option', { value: t.id, text: t.label })));
+      select.value = currentTheme();
+      return h('div', { class: 'settings-field' },
+        h('label', { class: 'label', for: 'theme-select', text: 'Theme' }),
+        h('span', { class: 'select-wrap' }, select),
+        h('p', { class: 'settings-hint', text: 'Applies right away and is remembered on this screen.' }));
+    },
+    foot() {
+      const now = Date.now();
+      const armed = gate.armedAt(now);
+      const busyId = gate.busy;
+      const enabled = st.avail === 'yes';
+      return h('div', { class: 'sys-foot' },
+        h('p', { class: `sys-msg${st.error ? ' is-error' : ''}`, role: st.error ? 'alert' : 'status', text: message() }),
+        h('div', { class: 'sys-actions', role: 'group', 'aria-label': 'Power' },
+          SYSTEM_ACTIONS.map((a) => {
+            const isArmed = armed === a.id;
+            const isBusy = busyId === a.id;
+            const cls = ['sys-btn', a.danger && 'is-danger', isArmed && 'is-armed', isBusy && 'is-busy'].filter(Boolean).join(' ');
+            return h('button', {
+              type: 'button',
+              class: cls,
+              'data-key': `sys:${a.id}`,
+              'data-action': a.id,
+              disabled: !enabled || !!busyId,
+              'aria-busy': isBusy ? 'true' : null,
+              onclick: () => tap(a),
+            },
+            svgIcon(a.icon),
+            h('span', { class: 'sys-label', text: isBusy ? 'Sending...' : isArmed ? 'Tap again to confirm' : a.label }));
+          })));
+    },
+    onClose() {
+      clearTimeout(st.timer);
+    },
+  };
+  showSheet(ctrl);
+  loadAvailability();
+}
+
+let sysOverlayEl = null;
+
+function showSystemOverlay(action) {
+  if (sysOverlayEl) sysOverlayEl.remove();
+  const title = h('h2', { id: 'sys-overlay-title', tabindex: '-1', text: action.overlay.title });
+  const el = h('div', {
+    class: 'sys-overlay',
+    role: 'alertdialog',
+    'aria-modal': 'true',
+    'aria-labelledby': 'sys-overlay-title',
+  },
+  h('div', { class: 'spinner', 'aria-hidden': 'true' }),
+  title,
+  action.overlay.text ? h('p', { text: action.overlay.text }) : null);
+  sysOverlayEl = el;
+  document.body.append(el);
+  appEl.inert = true;
+  title.focus({ preventScroll: true });
+  if (action.waitForHealth) watchRestart(el);
+}
+
+async function probeHealth() {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 2500);
+  try {
+    const res = await fetch('/health', { cache: 'no-store', signal: ctrl.signal, credentials: 'same-origin' });
+    if (!res.ok) return false;
+    const body = await res.json().catch(() => null);
+    return !!(body && body.ok);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function watchRestart(el) {
+  const watch = healthWatch({ start: Date.now() });
+  for (;;) {
+    const verdict = watch.feed(await probeHealth(), Date.now());
+    if (verdict === 'reload') {
+      window.location.reload();
+      return;
+    }
+    if (verdict === 'timeout') break;
+    await new Promise((resolve) => setTimeout(resolve, HEALTH_INTERVAL_MS));
+  }
+  el.classList.add('is-error');
+  const title = h('h2', { id: 'sys-overlay-title', tabindex: '-1', text: 'The kiosk did not come back' });
+  el.replaceChildren(
+    title,
+    h('p', { text: 'No answer after 60 seconds. Try reloading; if that fails, restart the Pi.' }),
+    h('button', { type: 'button', class: 'btn btn-primary', text: 'Reload', onclick: () => window.location.reload() }));
+  title.focus({ preventScroll: true });
+}
+
+/* ------------------------------------------------------------------ */
 /* Scanner                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -1795,6 +2005,7 @@ function describeCode(code) {
 }
 
 attachScanner(window, (code, ctx) => {
+  if (sysOverlayEl) return; // shutting down / restarting: nothing to route to
   flash();
   if (current?.busy) {
     toast('Hold on — still saving the last change', 'warn');

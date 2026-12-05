@@ -12,6 +12,7 @@ token hygiene) and sanitised error paths.
 
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -828,6 +829,167 @@ class DemoPersistenceTest(FacadeTestCase):
             resp = self.client.get(f"/api/printers/{printer_id}/thumbnail")
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(resp.mimetype, "image/svg+xml")
+
+
+# --------------------------------------------------------------------------- #
+# System actions                                                               #
+# --------------------------------------------------------------------------- #
+
+
+class SystemActionsTest(FacadeTestCase):
+    ACTIONS = ("poweroff", "reboot", "app-stop", "app-restart")
+
+    def _enable(self, loopback=True):
+        os.environ["KIOSK_SYSTEM_ACTIONS"] = "1"
+        return {"REMOTE_ADDR": "127.0.0.1" if loopback else "192.0.2.10"}
+
+    def _post_action(self, action, environ=None):
+        return self.client.post(
+            f"/api/system/{action}",
+            data="{}",
+            content_type="application/json",
+            environ_base=environ or {},
+        )
+
+    def test_capabilities_flag_off(self):
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"actions": False})
+
+    def test_capabilities_flag_on_loopback(self):
+        self._enable()
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"actions": True})
+
+    def test_capabilities_flag_on_non_loopback(self):
+        self._enable(loopback=False)
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "192.0.2.10"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"actions": False})
+
+    def test_capabilities_ipv6_loopback(self):
+        self._enable()
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "::1"})
+        self.assertEqual(resp.get_json(), {"actions": True})
+
+    def test_disabled_post_is_403_and_runs_nothing(self):
+        # Flag off: a loopback POST must not spawn anything.
+        with mock.patch("app.subprocess.run") as run:
+            resp = self._post_action("reboot", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(resp.get_json(), {"error": "system actions are disabled"})
+            run.assert_not_called()
+
+    def test_non_loopback_post_is_403(self):
+        self._enable(loopback=False)
+        with mock.patch("app.subprocess.run") as run:
+            resp = self._post_action("reboot", {"REMOTE_ADDR": "192.0.2.10"})
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(resp.get_json(), {"error": "system actions are disabled"})
+            run.assert_not_called()
+
+    def test_unknown_action_404(self):
+        self._enable()
+        for action in ("foo", "Poweroff", "reboot;ls"):
+            resp = self._post_action(action, {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 404, action)
+
+    def test_cross_origin_post_rejected(self):
+        self._enable()
+        resp = self.client.post(
+            "/api/system/reboot",
+            data="{}",
+            content_type="application/json",
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+            headers={"Origin": "http://evil"},
+        )
+        self.assertEqual(resp.status_code, 403)
+        self.assertIn("error", resp.get_json())
+
+    def test_requires_json(self):
+        self._enable()
+        resp = self.client.post(
+            "/api/system/reboot", data="{}", environ_base={"REMOTE_ADDR": "127.0.0.1"}
+        )
+        self.assertEqual(resp.status_code, 415)
+
+    def test_rejects_unknown_body_fields(self):
+        self._enable()
+        resp = self.client.post(
+            "/api/system/reboot",
+            data=json.dumps({"force": True}),
+            content_type="application/json",
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        )
+        self.assertEqual(resp.status_code, 400)
+
+    def test_success_202_exact_argv_per_action(self):
+        for action in self.ACTIONS:
+            with self.subTest(action=action):
+                self._enable()
+                with mock.patch("app.subprocess.run") as run:
+                    run.return_value = mock.Mock(returncode=0)
+                    resp = self._post_action(action, {"REMOTE_ADDR": "127.0.0.1"})
+                    self.assertEqual(resp.status_code, 202, action)
+                    self.assertEqual(resp.get_json(), {"ok": True, "action": action})
+                    self.assertEqual(run.call_count, 1)
+                    args, kwargs = run.call_args
+                    self.assertEqual(
+                        args[0],
+                        [
+                            mock.ANY,  # absolute systemctl, resolved below
+                            "start",
+                            "--no-block",
+                            f"bambuddy-kiosk-action@{action}.service",
+                        ],
+                    )
+                    self.assertEqual(kwargs["timeout"], 10)
+                    self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+                    self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+                    self.assertIs(kwargs["check"], False)
+
+    def test_systemctl_path_absolute(self):
+        self._enable()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self._post_action("poweroff", {"REMOTE_ADDR": "127.0.0.1"})
+            argv = run.call_args[0][0]
+            self.assertTrue(os.path.isabs(argv[0]), argv[0])
+            self.assertTrue(argv[0].endswith("systemctl"))
+
+    def test_failure_502_fixed_message_no_output_leak(self):
+        self._enable()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=3, stdout="unit is masked\n", stderr="boom\n")
+            resp = self._post_action("reboot", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 502)
+            body = resp.get_data(as_text=True)
+            self.assertEqual(resp.get_json(), {"error": "system action failed"})
+            self.assertNotIn("boom", body)
+            self.assertNotIn("masked", body)
+
+    def test_exception_502(self):
+        self._enable()
+        with mock.patch("app.subprocess.run", side_effect=OSError("no systemctl")):
+            resp = self._post_action("reboot", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 502)
+            body = resp.get_data(as_text=True)
+            self.assertEqual(resp.get_json(), {"error": "system action failed"})
+            self.assertNotIn("no systemctl", body)
+
+    def test_demo_mode_does_not_bypass_gating(self):
+        self._make_demo()
+        with mock.patch("app.subprocess.run") as run:
+            resp = self._post_action("poweroff", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 403)
+            run.assert_not_called()
+        self._enable()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            resp = self._post_action("poweroff", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 202)
+            run.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 from urllib.parse import urlsplit
@@ -914,6 +916,83 @@ def api_scan():
         result["printerId"] = resolved["printerId"]
         result["amsId"] = resolved["amsId"]
     return jsonify(result)
+
+
+# --------------------------------------------------------------------------- #
+# API: system actions (poweroff / reboot / app-stop / app-restart)             #
+# --------------------------------------------------------------------------- #
+
+_SYSTEM_ACTIONS = ("poweroff", "reboot", "app-stop", "app-restart")
+_SYSTEM_ACTION_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+def _system_actions_enabled() -> bool:
+    """System actions require the explicit env opt-in."""
+    return os.environ.get("KIOSK_SYSTEM_ACTIONS") == "1"
+
+
+def _request_loopback() -> bool:
+    """True only for clients whose source address is this host."""
+    addr = request.remote_addr
+    return addr in ("127.0.0.1", "::1")
+
+
+def _system_actions_available() -> bool:
+    return _system_actions_enabled() and _request_loopback()
+
+
+def _systemctl():
+    """Absolute systemctl path resolved at call time, with a static fallback."""
+    return shutil.which("systemctl") or "/usr/bin/systemctl"
+
+
+def _system_action_unit(action: str) -> str:
+    return f"bambuddy-kiosk-action@{action}.service"
+
+
+def _run_system_action(action: str) -> bool:
+    """Start the root action unit via systemctl; True on a clean spawn.
+
+    Never raises, never leaks the underlying output: the caller maps any
+    failure to a single fixed error string.
+    """
+    argv = ["systemctl", "start", "--no-block", _system_action_unit(action)]
+    try:
+        completed = subprocess.run(
+            [_systemctl()] + argv[1:],
+            timeout=10,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        return False
+    return completed.returncode == 0
+
+
+@app.route("/api/system", methods=["GET"])
+def api_system():
+    return jsonify({"actions": _system_actions_available()})
+
+
+@app.route("/api/system/<action>", methods=["POST"])
+def api_system_action(action):
+    if not _SYSTEM_ACTION_RE.match(action) or action not in _SYSTEM_ACTIONS:
+        return _err("not found", 404)
+    origin_err = _check_origin()
+    if origin_err:
+        return origin_err
+    if not _system_actions_available():
+        return _err("system actions are disabled", 403)
+    data, err = _require_json()
+    if err:
+        return err
+    err = _reject_unknown(data, ())
+    if err:
+        return err
+    if not _run_system_action(action):
+        return _err("system action failed", 502)
+    return jsonify({"ok": True, "action": action}), 202
 
 
 # --------------------------------------------------------------------------- #

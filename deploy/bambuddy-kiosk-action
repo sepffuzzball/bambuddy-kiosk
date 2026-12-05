@@ -1,0 +1,26 @@
+#!/bin/sh
+# Root helper started via bambuddy-kiosk-action@.service (polkit-gated).
+# One argument: the action verb. See deploy/50-bambuddy-kiosk-actions.rules.
+set -eu
+
+case "${1-}" in
+  poweroff)
+    systemctl poweroff
+    ;;
+  reboot)
+    systemctl reboot
+    ;;
+  app-restart)
+    systemctl restart bambuddy-kiosk.service
+    ;;
+  app-stop)
+    # Close only the kiosk Chromium; services keep running and the desktop
+    # stays up. The pattern matches the kiosk browser's user-data-dir, never
+    # the underlying services.
+    pkill -TERM -u "${KIOSK_USER:-pi}" -f -- '--user-data-dir=[^ ]*bambuddy-kiosk/chromium' || true
+    ;;
+  *)
+    echo "usage: bambuddy-kiosk-action {poweroff|reboot|app-stop|app-restart}" >&2
+    exit 64
+    ;;
+esac

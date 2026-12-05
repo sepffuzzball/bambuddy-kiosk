@@ -1,10 +1,11 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="tokyo-night">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <title>Print Workshop</title>
+  <script src="theme-boot.js"></script>
   <link rel="stylesheet" href="style.css">
   <script type="module" src="app.js"></script>
 </head>
@@ -17,6 +18,12 @@
         <button type="button" class="tab" data-view="locations">Locations</button>
       </nav>
       <div class="topbar-right">
+        <button type="button" class="btn btn-gear" id="open-settings" aria-label="Settings" title="Settings">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M19.00 9.60L21.80 10.01L21.80 13.99L19.00 14.40L18.65 15.25L20.33 17.53L17.53 20.33L15.25 18.65L14.40 19.00L13.99 21.80L10.01 21.80L9.60 19.00L8.75 18.65L6.47 20.33L3.67 17.53L5.35 15.25L5.00 14.40L2.20 13.99L2.20 10.01L5.00 9.60L5.35 8.75L3.67 6.47L6.47 3.67L8.75 5.35L9.60 5.00L10.01 2.20L13.99 2.20L14.40 5.00L15.25 5.35L17.53 3.67L20.33 6.47L18.65 8.75Z"/>
+            <circle cx="12" cy="12" r="3.2"/>
+          </svg>
+        </button>
         <div class="conn" id="conn">
           <span class="conn-dot" aria-hidden="true"></span>
           <span class="conn-text" role="status" aria-live="polite">Connecting&hellip;</span>
