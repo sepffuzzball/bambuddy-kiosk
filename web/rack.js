@@ -37,13 +37,30 @@ export function isActiveExternal(slot) {
   return slot.spoolId != null && slot.spoolId !== '';
 }
 
+/** A rack slot counts as physically present only when the server says exists === true. */
+export const isRackSlotPresent = (slot) => !!slot && slot.exists === true;
+
+/** True when an external slot reports filament (not just a remembered spool id). */
+export function externalHasFilament(slot) {
+  if (!slot) return false;
+  return slot.exists === true || (typeof slot.name === 'string' && slot.name.trim() !== '');
+}
+
 /**
  * The nine physical rack cells in position order.
  * Bottom row holds odd positions 1,3,5,7,9; top row holds evens 2,4,6,8 shifted
  * half a tile right. On a 10-column grid every tile spans 2 columns and starts
  * at column == position.
- * Each cell: { position, row: 'top'|'bottom', column, kind: 'rack'|'external'|'missing', ams, slot }
+ * Each cell: { position, row: 'top'|'bottom', column, kind: 'rack'|'external'|'missing',
+ *              ams, slot, rack, rackSlot, external, bypass }
+ * ams/slot is the coordinate the tile targets; rackSlot/bypass are the raw
+ * candidates at that position (either may be null).
  * Rack slots are matched by slot.slot + 1 === position, never by array order.
+ * A physically present rack slot always wins: the tile is the AMS slot even if
+ * the firmware also keeps an active external input at that position. The tile
+ * becomes an external bypass only when the rack slot is absent (not reported or
+ * exists !== true) and the external slot is active. Positions 2 and 4 have no
+ * bypass path.
  */
 export function rackCells(rack, external = null) {
   const rackSlots = Array.isArray(rack?.slots) ? rack.slots : [];
@@ -57,7 +74,7 @@ export function rackCells(rack, external = null) {
     let kind = 'missing';
     let ams = null;
     let slot = null;
-    if (bypass) {
+    if (bypass && !isRackSlotPresent(rackSlot)) {
       kind = 'external';
       ams = external;
       slot = bypass;
@@ -66,9 +83,53 @@ export function rackCells(rack, external = null) {
       ams = rack;
       slot = rackSlot;
     }
-    cells.push({ position, row: position % 2 === 0 ? 'top' : 'bottom', column: position, kind, ams, slot });
+    cells.push({
+      position, row: position % 2 === 0 ? 'top' : 'bottom', column: position, kind, ams, slot,
+      rack, rackSlot, external, bypass: kind === 'external' ? bypass : null,
+    });
   }
   return cells;
+}
+
+/**
+ * Destinations an operator can pick for a rack cell. Only a bypass tile offers
+ * a choice: the (empty) AMS slot at that position, when the server reports it,
+ * and the external input. Every other cell has its single coordinate.
+ * Each choice: { kind: 'rack'|'external', ams, slot, index, label, preferred }.
+ * Exactly one choice is preferred: the external input when it has filament,
+ * otherwise the AMS slot.
+ */
+export function cellChoices(cell) {
+  if (!cell || cell.kind === 'missing' || !cell.slot) return [];
+  const index = cell.position - 1;
+  if (cell.kind !== 'external') {
+    return [{ kind: cell.kind, ams: cell.ams, slot: cell.slot, index, label: `AMS slot ${cell.position}`, preferred: true }];
+  }
+  const ext = { kind: 'external', ams: cell.ams, slot: cell.slot, index, label: `External bypass ${cell.position}`, preferred: true };
+  if (!cell.rackSlot || !cell.rack) return [ext];
+  const preferExternal = externalHasFilament(cell.slot);
+  ext.preferred = preferExternal;
+  const amsChoice = { kind: 'rack', ams: cell.rack, slot: cell.rackSlot, index, label: `AMS slot ${cell.position}`, preferred: !preferExternal };
+  return [amsChoice, ext];
+}
+
+/**
+ * { cell, choices } when (amsId, slot) is either coordinate of a bypass tile
+ * on this printer (choices has one entry when the AMS slot is not reported);
+ * otherwise null.
+ */
+export function choicesFor(amsList, amsId, slotValue) {
+  for (const unit of planUnits(amsList)) {
+    if (unit.kind !== 'rack') continue;
+    for (const cell of unit.cells) {
+      if (cell.kind !== 'external') continue;
+      const choices = cellChoices(cell);
+      if (choices.some((c) => sameId(c.ams.id, amsId) && sameId(c.slot.slot, slotValue))) {
+        return { cell, choices };
+      }
+    }
+  }
+  return null;
 }
 
 /**

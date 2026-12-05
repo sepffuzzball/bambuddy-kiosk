@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   rackCells, planUnits, targetableSlots, unitMatches, unitIdFor, displayPosition, slotLabel, isActiveExternal,
+  cellChoices, choicesFor,
 } from '../web/rack.js';
 
 const rackSlot = (slot, extra = {}) => ({ slot, exists: true, name: '', color: null, spoolId: null, ...extra });
@@ -37,7 +38,24 @@ test('missing rack slots become placeholders', () => {
   assert.equal(cells[1].slot, null);
 });
 
-test('active external slots replace their rack position, except 2 and 4', () => {
+// Rack whose positions listed in `empty` report exists:false (no AMS filament).
+function rackWithEmpty(empty) {
+  return rack([0, 1, 2, 3, 4, 5, 6, 7, 8].map((s) => rackSlot(s, empty.includes(s + 1) ? { exists: false } : { name: `R${s + 1}` })));
+}
+
+test('a present AMS slot beats an active external input at the same position', () => {
+  // Live H3C: slot 5 (position 6) has PETG while vt_tray 250 at position 6 is still configured.
+  const ext = external([extSlot(5, 6, { exists: true, name: 'TPU' }), extSlot(1, 1, { exists: true, name: 'TPU' })]);
+  const cells = rackCells(rack(), ext);
+  for (const c of cells) {
+    assert.equal(c.kind, 'rack', `pos ${c.position}`);
+    assert.equal(c.ams.id, 32);
+    assert.equal(c.slot.slot + 1, c.position);
+    assert.equal(c.bypass, null);
+  }
+});
+
+test('external bypass shows only where the AMS slot is absent, never at 2 and 4', () => {
   const ext = external([
     extSlot(3, 1, { exists: true }),
     extSlot(7, 6, { name: 'PETG', color: '#ff0000' }),
@@ -47,17 +65,54 @@ test('active external slots replace their rack position, except 2 and 4', () => 
     extSlot(6, 3), // reported but inactive
     extSlot(8, null, { exists: true }), // generic
   ]);
-  const cells = rackCells(rack(), ext);
+  // Positions 1, 2, 3, 4, 6 empty in the AMS; 9 present.
+  const cells = rackCells(rackWithEmpty([1, 2, 3, 4, 6]), ext);
   const byPos = Object.fromEntries(cells.map((c) => [c.position, c]));
-  for (const [pos, slot] of [[1, 3], [6, 7], [9, 1]]) {
+  for (const [pos, slot] of [[1, 3], [6, 7]]) {
     assert.equal(byPos[pos].kind, 'external', `pos ${pos}`);
     assert.equal(byPos[pos].ams.id, 255);
     assert.equal(byPos[pos].slot.slot, slot, 'keeps the real upstream slot');
+    assert.equal(byPos[pos].rackSlot.slot + 1, pos, 'still knows the empty AMS slot');
   }
-  for (const pos of [2, 3, 4, 5, 7, 8]) {
+  assert.equal(byPos[9].kind, 'rack', 'AMS present at 9 beats the active external');
+  for (const pos of [2, 3, 4, 5, 7, 8, 9]) {
     assert.equal(byPos[pos].kind, 'rack', `pos ${pos}`);
     assert.equal(byPos[pos].ams.id, 32);
   }
+  // Even with the whole rack missing, 2 and 4 never become bypass tiles.
+  const bare = rackCells(rack([]), ext);
+  assert.equal(bare[1].kind, 'missing');
+  assert.equal(bare[3].kind, 'missing');
+  assert.deepEqual(bare.filter((c) => c.kind === 'external').map((c) => c.position), [1, 6, 9]);
+});
+
+test('bypass choices offer both coordinates, or only external without a rack slot', () => {
+  const ext = external([extSlot(1, 1, { exists: true, name: 'TPU' }), extSlot(5, 6, { spoolId: 9 })]);
+  const r = rackWithEmpty([1, 6]);
+  const cells = rackCells(r, ext);
+  const one = cellChoices(cells[0]);
+  assert.deepEqual(one.map((c) => [c.kind, c.ams.id, c.slot.slot, c.label, c.preferred]), [
+    ['rack', 32, 0, 'AMS slot 1', false],
+    ['external', 255, 1, 'External bypass 1', true],
+  ], 'external preferred when it has filament');
+  const six = cellChoices(cells[5]);
+  assert.deepEqual(six.map((c) => [c.kind, c.ams.id, c.slot.slot, c.preferred]), [
+    ['rack', 32, 5, true],
+    ['external', 255, 5, false],
+  ], 'AMS preferred when the external input reports no filament');
+  assert.deepEqual(cellChoices(cells[1]).map((c) => [c.ams.id, c.slot.slot]), [[32, 1]], 'plain AMS tile has one target');
+
+  const noRackSlot = rackCells(rack([rackSlot(4)]), ext);
+  assert.deepEqual(cellChoices(noRackSlot[0]).map((c) => [c.kind, c.ams.id, c.slot.slot]), [['external', 255, 1]]);
+  assert.deepEqual(cellChoices(noRackSlot[2]), [], 'missing cell');
+
+  const list = [ams1, r, ext];
+  assert.equal(choicesFor(list, 255, 1).cell.position, 1);
+  assert.equal(choicesFor(list, 32, 0).choices.length, 2, 'AMS coordinate finds the same choice');
+  assert.equal(choicesFor(list, '255', '5').cell.position, 6);
+  assert.equal(choicesFor(list, 32, 1), null, 'plain AMS slot has no choice');
+  assert.equal(choicesFor(list, 0, 0), null);
+  assert.equal(choicesFor([ams1, ext], 255, 1), null, 'no rack, no fold');
 });
 
 test('no bypass is invented without data', () => {
@@ -72,6 +127,7 @@ test('no bypass is invented without data', () => {
 test('a bypass can fill a position the rack does not report', () => {
   const cells = rackCells(rack([rackSlot(0)]), external([extSlot(2, 5, { exists: true })]));
   assert.equal(cells[4].kind, 'external');
+  assert.equal(cells[4].rackSlot, null);
   assert.equal(cells[2].kind, 'missing');
 });
 
@@ -87,8 +143,8 @@ test('planUnits folds the external unit into a rack and leaves others alone', ()
 });
 
 test('targetable slots skip placeholders and include bypass coordinates', () => {
-  const ext = external([extSlot(7, 6, { exists: true }), extSlot(8, 2, { exists: true })]);
-  const t = targetableSlots([ams1, rack([rackSlot(0), rackSlot(5)]), ext]);
+  const ext = external([extSlot(7, 6, { exists: true }), extSlot(8, 2, { exists: true }), extSlot(3, 1, { exists: true })]);
+  const t = targetableSlots([ams1, rack([rackSlot(0), rackSlot(5, { exists: false })]), ext]);
   assert.deepEqual(t.map((x) => [x.ams.id, x.slot.slot]), [[0, 0], [0, 1], [0, 2], [0, 3], [32, 0], [255, 7]]);
 });
 

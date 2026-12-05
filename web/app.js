@@ -2,8 +2,10 @@
 // All dynamic text goes through textContent / attributes; no innerHTML.
 
 import { attachScanner, routeScan, isEditable } from './scan.js';
-import { attachDragPan } from './pan.js';
-import { planUnits, targetableSlots, unitMatches, unitIdFor, displayPosition, slotLabel as unitSlotLabel } from './rack.js';
+import { attachGlobalDragPan } from './pan.js';
+import {
+  planUnits, targetableSlots, unitMatches, unitIdFor, displayPosition, cellChoices, choicesFor, slotLabel as unitSlotLabel,
+} from './rack.js';
 
 const POLL_MS = 3000;
 const POLL_ERROR_MS = 6000;
@@ -497,7 +499,7 @@ function machineCard(printer) {
     h('div', { class: 'ams-list' },
       printer.ams.length
         ? amsBlocks(printer, {
-          onSlot: (ams, slot, index) => onMachineSlot(printer, ams, slot, index),
+          onSlot: (ams, slot, index, cell) => onMachineSlot(printer, ams, slot, index, cell),
         })
         : h('p', { class: 'no-ams', text: 'No AMS units reported for this printer.' })));
 }
@@ -505,8 +507,9 @@ function machineCard(printer) {
 /**
  * All unit blocks for a printer, shared by the dashboard and both destination
  * flows. A 3-high rack absorbs the external unit (bypass chips inline); without
- * a rack the external unit is its own block. onSlot(ams, slot, index) always
- * receives the effective unit (e.g. ams 255 for a bypass tile) and its real slot.
+ * a rack the external unit is its own block. onSlot(ams, slot, index, cell) always
+ * receives the effective unit (e.g. ams 255 for a bypass tile) and its real slot;
+ * rack tiles also pass their cell so callers can offer the bypass choice.
  */
 function amsBlocks(printer, { onSlot, confirmKey = null, targetAmsId = null }) {
   return planUnits(printer.ams).map((unit) => amsBlock(printer, unit, {
@@ -522,7 +525,7 @@ function amsBlock(printer, unit, { onSlot, confirmKey = null, target = false }) 
       const el = cell.kind === 'missing'
         ? missingSlot(printer, ams, cell.position)
         : slotButton(printer, cell.ams, cell.slot, cell.position - 1, {
-          onClick: () => onSlot(cell.ams, cell.slot, cell.position - 1),
+          onClick: () => onSlot(cell.ams, cell.slot, cell.position - 1, cell),
           confirm: confirmKey === slotKey(printer, cell.ams, cell.slot),
           bypass: cell.kind === 'external',
         });
@@ -590,9 +593,39 @@ function missingSlot(printer, rack, position) {
   h('span', { class: 'slot-name', text: 'No slot', 'aria-hidden': 'true' }));
 }
 
-function onMachineSlot(printer, ams, slot, index) {
+function onMachineSlot(printer, ams, slot, index, cell) {
   if (slot.spoolId != null && find.spool(slot.spoolId)) openSpoolSheet(slot.spoolId);
-  else openTargetSheet({ printerId: printer.id, amsId: ams.id, slot: { amsId: ams.id, value: slot.slot, index } });
+  else openTargetSheet({ printerId: printer.id, amsId: ams.id, slot: initialTarget(ams, slot, index, cell) });
+}
+
+/**
+ * Target for a tapped tile. A bypass tile (empty AMS slot + active external
+ * input) starts on its preferred destination; the sheet lets the operator switch.
+ */
+function initialTarget(ams, slot, index, cell) {
+  const pick = cell?.kind === 'external' ? cellChoices(cell).find((c) => c.preferred) : null;
+  return pick
+    ? { amsId: pick.ams.id, value: pick.slot.slot, index: pick.index }
+    : { amsId: ams.id, value: slot.slot, index };
+}
+
+/** Two-way AMS / external choice buttons for a bypass position. */
+function bypassChoice(choices, { isOn, onPick, confirmKey = null, printer = null, disabled = false }) {
+  return h('div', { class: 'seg bypass-choice', role: 'group', 'aria-label': 'Load into' }, choices.map((c) => {
+    const confirming = printer && confirmKey === slotKey(printer, c.ams, c.slot);
+    return h('button', {
+      type: 'button',
+      class: `seg-btn bypass-opt${confirming ? ' is-confirm' : ''}`,
+      'aria-pressed': isOn(c) ? 'true' : 'false',
+      'data-choice': c.kind,
+      'data-ams-id': String(c.ams.id),
+      'data-slot': String(c.slot.slot),
+      disabled,
+      onclick: () => onPick(c),
+    },
+    h('span', { class: 'bypass-opt-label', text: c.label }),
+    h('span', { class: 'bypass-opt-sub', text: confirming ? 'Tap again to replace' : (slotOccupied(c.slot) ? str(c.slot.name, 'Loaded') : 'Empty') }));
+  }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -605,9 +638,10 @@ const invSearch = $('#inv-search');
 invSearch.addEventListener('input', () => renderInventory());
 
 // labwc on the Pi can deliver the touchscreen as an emulated mouse; let a mouse
-// drag pan these lists. Native touch, wheel and keyboard scrolling are untouched.
-attachDragPan(invList);
-attachDragPan(locList);
+// drag pan whatever scroll container is under the finger (lists, sheets,
+// pickers, the machines view), including ones created later. Native touch,
+// wheel and keyboard scrolling are untouched.
+attachGlobalDragPan(document);
 
 // Polls replace state whenever anything changes (printer progress, temps...).
 // Only rebuild a list when what it displays changed, so a scroll, drag or tap in
@@ -909,7 +943,7 @@ function spoolSummary(spool, extra) {
 /* ------------------------------------------------------------------ */
 
 function destinationPicker({ getSpool, onDone }) {
-  const st = { printerId: null, amsId: null, confirm: null, busy: false };
+  const st = { printerId: null, amsId: null, confirm: null, choice: null, busy: false };
 
   function ensurePrinter() {
     const printers = state.data?.printers || [];
@@ -922,6 +956,7 @@ function destinationPicker({ getSpool, onDone }) {
     st.printerId = printerId;
     st.amsId = amsId;
     st.confirm = null;
+    st.choice = null;
     renderSheet();
     const blockId = amsId != null ? unitIdFor(find.printer(printerId)?.ams, amsId) : null;
     const target = amsId != null
@@ -949,9 +984,18 @@ function destinationPicker({ getSpool, onDone }) {
     }
   }
 
-  function tapSlot(printer, ams, slot, index) {
+  function tapSlot(printer, ams, slot, index, cell = null) {
     const spool = getSpool();
     if (!spool || st.busy) return;
+    if (cell?.kind === 'external' && cellChoices(cell).length > 1) {
+      // Bypass tile over an empty AMS slot: ask which path to load.
+      st.choice = st.choice === cell.position ? null : cell.position;
+      st.confirm = null;
+      renderSheet();
+      const panel = sheetBody.querySelector('.bypass-panel');
+      if (panel) panel.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      return;
+    }
     if (sameId(slot.spoolId, spool.id)) {
       toast('That spool is already in this slot', 'info');
       return;
@@ -1000,6 +1044,31 @@ function destinationPicker({ getSpool, onDone }) {
     return false;
   }
 
+  function choicePanel(printer) {
+    if (st.choice == null) return null;
+    const cell = planUnits(printer.ams).flatMap((u) => (u.kind === 'rack' ? u.cells : []))
+      .find((c) => c.position === st.choice && c.kind === 'external');
+    const choices = cell ? cellChoices(cell) : [];
+    if (choices.length < 2) {
+      st.choice = null;
+      return null;
+    }
+    return h('div', { class: 'bypass-panel' },
+      h('div', { class: 'bypass-panel-head' },
+        h('span', { class: 'label', text: `Position ${cell.position}: load into` }),
+        h('button', {
+          type: 'button', class: 'btn btn-sm btn-ghost', text: 'Cancel', disabled: st.busy,
+          onclick: () => { st.choice = null; st.confirm = null; renderSheet(); },
+        })),
+      bypassChoice(choices, {
+        isOn: (c) => c.preferred,
+        printer,
+        confirmKey: st.confirm,
+        disabled: st.busy,
+        onPick: (c) => tapSlot(printer, c.ams, c.slot, c.index),
+      }));
+  }
+
   function body() {
     if (!state.data) return loadingBlock(state.error ? 'Waiting for the server…' : 'Loading machines…');
     ensurePrinter();
@@ -1024,11 +1093,12 @@ function destinationPicker({ getSpool, onDone }) {
         ? h('div', { class: 'dest-slots' },
           selected.ams.length
             ? amsBlocks(selected, {
-              onSlot: (ams, slot, index) => tapSlot(selected, ams, slot, index),
+              onSlot: (ams, slot, index, cell) => tapSlot(selected, ams, slot, index, cell),
               confirmKey: st.confirm,
               targetAmsId: st.amsId,
             })
-            : h('p', { class: 'no-ams', text: 'This printer reports no AMS units.' }))
+            : h('p', { class: 'no-ams', text: 'This printer reports no AMS units.' }),
+          choicePanel(selected))
         : printers.length > 1 ? h('p', { class: 'hint', text: 'Choose a printer to see its slots.' }) : null);
     const locs = state.data.locations;
     const right = h('div', { class: 'dest-col' },
@@ -1184,9 +1254,9 @@ function openTargetSheet({ printerId, amsId = null, slot = null }) {
             printer.ams.length
               ? amsBlocks(printer, {
                 targetAmsId: st.amsId,
-                onSlot: (ams, slot, index) => {
+                onSlot: (ams, slot, index, cell) => {
                   if (st.busy) return;
-                  st.slot = { amsId: ams.id, value: slot.slot, index };
+                  st.slot = initialTarget(ams, slot, index, cell);
                   sheetBody.scrollTop = 0;
                   renderSheet();
                 },
@@ -1197,6 +1267,8 @@ function openTargetSheet({ printerId, amsId = null, slot = null }) {
       const ams = printer.ams.find((a) => sameId(a.id, st.slot.amsId));
       const slot = ams?.slots.find((s) => sameId(s.slot, st.slot.value));
       const occupant = slot && slotOccupied(slot) ? str(slot.name, spoolTitle(find.spool(slot.spoolId))) : null;
+      const bypass = choicesFor(printer.ams, st.slot.amsId, st.slot.value);
+      const choices = bypass && bypass.choices.length > 1 ? bypass.choices : null;
       return [
         h('div', { class: 'summary' },
           h('span', { class: 'bin-icon', 'aria-hidden': 'true' }),
@@ -1204,6 +1276,19 @@ function openTargetSheet({ printerId, amsId = null, slot = null }) {
             h('div', { class: 'summary-title', text: `${str(printer.name, 'Printer')} · ${slotLabelAt(printer, st.slot.amsId, st.slot.value)}` }),
             h('div', { class: 'summary-sub', text: occupant ? `Currently ${occupant} — it will be replaced` : 'Slot is empty' })),
           h('button', { type: 'button', class: 'btn btn-sm', disabled: st.busy, text: 'Change slot', onclick: () => { if (st.busy) return; st.slot = null; renderSheet(); } })),
+        choices
+          ? h('div', { class: 'bypass-panel' },
+            h('span', { class: 'label', text: `Position ${bypass.cell.position}: load into` }),
+            bypassChoice(choices, {
+              isOn: (c) => sameId(c.ams.id, st.slot.amsId) && sameId(c.slot.slot, st.slot.value),
+              disabled: st.busy,
+              onPick: (c) => {
+                if (st.busy) return;
+                st.slot = { amsId: c.ams.id, value: c.slot.slot, index: c.index };
+                renderSheet();
+              },
+            }))
+          : null,
         h('div', { style: 'height:12px' }),
         scanHint(st.busy ? 'Saving…' : 'Scan a spool label, or pick one below.'),
         h('div', { style: 'height:12px' }),

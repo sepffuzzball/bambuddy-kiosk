@@ -13,6 +13,11 @@
 // After a real drag the click that follows the release is swallowed once.
 // While dragging, the element carries the `drag-panning` class so CSS can turn
 // off text selection and show a grabbing cursor.
+//
+// attachGlobalDragPan() does the same for a whole document: each qualifying
+// press pans the nearest ancestor that actually scrolls (overflow-y auto/scroll
+// with content taller than its box), so sheets and lists created later need no
+// wiring of their own.
 
 export const DEFAULTS = Object.freeze({
   threshold: 8, // px of vertical travel before a press becomes a pan
@@ -66,31 +71,53 @@ function defaultNow() {
   return typeof performance !== 'undefined' ? performance.now() : Date.now();
 }
 
+/** True when `node` is a vertical scroll container with something to scroll. */
+export function isScrollableY(node, getStyle) {
+  if (!node || node.nodeType !== 1 || typeof getStyle !== 'function') return false;
+  let style;
+  try { style = getStyle(node); } catch { return false; }
+  const oy = style && (style.overflowY || (typeof style.getPropertyValue === 'function' ? style.getPropertyValue('overflow-y') : ''));
+  if (oy !== 'auto' && oy !== 'scroll') return false;
+  return (node.scrollHeight || 0) > (node.clientHeight || 0) + 1;
+}
+
+/** Nearest ancestor of `target` (inclusive) that can scroll vertically, stopping at `root`. */
+export function findScrollableAncestor(target, root, getStyle) {
+  let node = target;
+  while (node && node.nodeType !== 9) {
+    if (isScrollableY(node, getStyle)) return node;
+    if (node === root) break;
+    node = node.parentNode;
+  }
+  return null;
+}
+
+function defaultStyleGetter(doc) {
+  const win = doc && doc.defaultView;
+  if (win && typeof win.getComputedStyle === 'function') return (el) => win.getComputedStyle(el);
+  if (typeof getComputedStyle === 'function') return (el) => getComputedStyle(el);
+  return null;
+}
+
 /**
- * Enable mouse drag-panning on a vertically scrollable element.
- * @param {HTMLElement} element the overflow-y:auto container
- * @param {object} [options] overrides for DEFAULTS, plus test hooks:
- *   now(), raf(cb), caf(id), setTimeout(cb, ms), clearTimeout(id),
- *   doc (event target for the one-shot click suppressor; default ownerDocument)
- * @returns {() => void} teardown
+ * Shared pan state machine. The scroll element is chosen per press by
+ * `resolve(event)` (fixed for attachDragPan, nearest scroller for the global
+ * variant); everything after the press is identical.
  */
-export function attachDragPan(element, options = {}) {
-  const opts = { ...DEFAULTS, ...options };
+function createPanner(opts, doc) {
   const now = opts.now || defaultNow;
   const raf = opts.raf || (typeof requestAnimationFrame === 'function' ? requestAnimationFrame : null);
   const caf = opts.caf || (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame : () => {});
   const setT = opts.setTimeout || setTimeout;
   const clearT = opts.clearTimeout || clearTimeout;
-  const doc = opts.doc || element.ownerDocument || null;
-  const clickTarget = doc || element;
 
-  let press = null; // { id, startY, startTop, dragging, samples }
-  let fling = null; // { id, v, t }
+  let press = null; // { el, id, startY, startTop, dragging, samples }
+  let fling = null; // { el, id, v, t }
   let suppressTimer = null;
   let suppressArmed = false;
 
-  function setClass(on) {
-    if (element.classList) element.classList[on ? 'add' : 'remove'](opts.className);
+  function setClass(el, on) {
+    if (el && el.classList) el.classList[on ? 'add' : 'remove'](opts.className);
   }
 
   function stopFling() {
@@ -117,21 +144,21 @@ export function attachDragPan(element, options = {}) {
     }, opts.clickSuppressMs);
   }
 
-  function releaseCapture(id) {
+  function releaseCapture(el, id) {
     try {
-      if (typeof element.hasPointerCapture === 'function' && element.hasPointerCapture(id)) {
-        element.releasePointerCapture(id);
+      if (typeof el.hasPointerCapture === 'function' && el.hasPointerCapture(id)) {
+        el.releasePointerCapture(id);
       }
     } catch { /* pointer already gone */ }
   }
 
   function endPress() {
     if (!press) return;
-    const { id, dragging } = press;
+    const { el, id, dragging } = press;
     press = null;
     if (dragging) {
-      setClass(false);
-      releaseCapture(id);
+      setClass(el, false);
+      releaseCapture(el, id);
     }
   }
 
@@ -141,13 +168,10 @@ export function attachDragPan(element, options = {}) {
     if (sel && typeof sel.removeAllRanges === 'function' && !sel.isCollapsed) sel.removeAllRanges();
   }
 
-  function maxScroll() {
-    return Math.max(0, (element.scrollHeight || 0) - (element.clientHeight || 0));
-  }
-
-  function scrollTo(top) {
-    const clamped = Math.min(maxScroll(), Math.max(0, top));
-    element.scrollTop = clamped;
+  function scrollTo(el, top) {
+    const max = Math.max(0, (el.scrollHeight || 0) - (el.clientHeight || 0));
+    const clamped = Math.min(max, Math.max(0, top));
+    el.scrollTop = clamped;
     return clamped;
   }
 
@@ -163,16 +187,16 @@ export function attachDragPan(element, options = {}) {
     return Math.max(-opts.maxFlingVelocity, Math.min(opts.maxFlingVelocity, v));
   }
 
-  function startFling(v) {
+  function startFling(el, v) {
     if (!opts.momentum || !raf || Math.abs(v) < opts.minFlingVelocity) return;
-    fling = { id: null, v, t: now() };
+    fling = { el, id: null, v, t: now() };
     const step = () => {
       if (!fling) return;
       const t = now();
       const dt = Math.max(1, Math.min(64, t - fling.t));
       fling.t = t;
-      const before = element.scrollTop;
-      const after = scrollTo(before + fling.v * dt);
+      const before = el.scrollTop;
+      const after = scrollTo(el, before + fling.v * dt);
       fling.v *= Math.pow(opts.friction, dt / 16);
       if (Math.abs(fling.v) < opts.stopVelocity || after === before) {
         fling = null;
@@ -183,20 +207,29 @@ export function attachDragPan(element, options = {}) {
     fling.id = raf(step);
   }
 
-  function onPointerDown(e) {
+  /** Every pointerdown first stops a fling, disarms suppression and drops a stale press. */
+  function reset() {
     stopFling();
     disarmClick();
     if (press) endPress();
-    if (opts.trustedOnly && e.isTrusted === false) return;
-    if (e.pointerType !== 'mouse') return; // touch/pen keep native behaviour
-    if (e.button !== 0) return;
-    if (e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
-    if (isPanExcluded(e.target, element)) return;
-    if (isOnScrollbar(element, e.clientX, e.clientY)) return;
+  }
+
+  function qualifies(e) {
+    if (opts.trustedOnly && e.isTrusted === false) return false;
+    if (e.pointerType !== 'mouse') return false; // touch/pen keep native behaviour
+    if (e.button !== 0) return false;
+    if (e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return false;
+    return true;
+  }
+
+  function begin(el, e) {
+    if (isPanExcluded(e.target, el)) return;
+    if (isOnScrollbar(el, e.clientX, e.clientY)) return;
     press = {
+      el,
       id: e.pointerId,
       startY: e.clientY,
-      startTop: element.scrollTop,
+      startTop: el.scrollTop,
       dragging: false,
       samples: [{ y: e.clientY, t: now() }],
     };
@@ -209,18 +242,19 @@ export function attachDragPan(element, options = {}) {
       endPress();
       return;
     }
+    const el = press.el;
     const dy = e.clientY - press.startY;
     if (!press.dragging) {
       if (Math.abs(dy) < opts.threshold) return;
       press.dragging = true;
-      setClass(true);
+      setClass(el, true);
       clearSelection();
       try {
-        if (typeof element.setPointerCapture === 'function') element.setPointerCapture(press.id);
+        if (typeof el.setPointerCapture === 'function') el.setPointerCapture(press.id);
       } catch { /* pointer no longer active */ }
     }
     if (e.cancelable !== false && typeof e.preventDefault === 'function') e.preventDefault();
-    scrollTo(press.startTop - dy);
+    scrollTo(el, press.startTop - dy);
     const t = now();
     press.samples.push({ y: e.clientY, t });
     if (press.samples.length > 20) press.samples.splice(0, press.samples.length - 20);
@@ -228,14 +262,13 @@ export function attachDragPan(element, options = {}) {
 
   function onPointerUp(e) {
     if (!press || e.pointerId !== press.id) return;
-    const wasDragging = press.dragging;
+    const { el, dragging: wasDragging, samples } = press;
     const t = now();
-    const samples = press.samples;
     if (wasDragging) samples.push({ y: e.clientY, t });
     endPress();
     if (wasDragging) {
       armClick();
-      startFling(releaseVelocity(samples, t));
+      startFling(el, releaseVelocity(samples, t));
     }
   }
 
@@ -271,28 +304,92 @@ export function attachDragPan(element, options = {}) {
     stopFling();
   }
 
-  const listeners = [
-    [element, 'pointerdown', onPointerDown, false],
-    [element, 'pointermove', onPointerMove, false],
-    [element, 'pointerup', onPointerUp, false],
-    [element, 'pointercancel', onPointerCancel, false],
-    [element, 'lostpointercapture', onLostCapture, false],
-    [element, 'selectstart', onSelectStart, false],
-    [element, 'dragstart', onDragStart, false],
-    [element, 'wheel', onUserScroll, { passive: true }],
-    [element, 'touchstart', onUserScroll, { passive: true }],
-    [element, 'keydown', onUserScroll, false],
-    [clickTarget, 'click', onClick, true],
-  ];
-  for (const [t, type, fn, o] of listeners) t.addEventListener(type, fn, o);
-
-  return function teardown() {
-    for (const [t, type, fn, o] of listeners) {
-      t.removeEventListener(type, fn, typeof o === 'object' ? false : o);
-    }
+  function teardown() {
+    const el = press && press.el;
     stopFling();
     disarmClick();
     endPress();
-    setClass(false);
+    return el;
+  }
+
+  return {
+    reset, qualifies, begin, onPointerMove, onPointerUp, onPointerCancel, onLostCapture,
+    onClick, onSelectStart, onDragStart, onUserScroll, teardown, setClass,
+  };
+}
+
+function bind(listeners) {
+  for (const [t, type, fn, o] of listeners) t.addEventListener(type, fn, o);
+  return () => {
+    for (const [t, type, fn, o] of listeners) {
+      t.removeEventListener(type, fn, typeof o === 'object' ? false : o);
+    }
+  };
+}
+
+function panListeners(host, clickTarget, p, onPointerDown) {
+  return [
+    [host, 'pointerdown', onPointerDown, false],
+    [host, 'pointermove', p.onPointerMove, false],
+    [host, 'pointerup', p.onPointerUp, false],
+    [host, 'pointercancel', p.onPointerCancel, false],
+    [host, 'lostpointercapture', p.onLostCapture, false],
+    [host, 'selectstart', p.onSelectStart, false],
+    [host, 'dragstart', p.onDragStart, false],
+    [host, 'wheel', p.onUserScroll, { passive: true }],
+    [host, 'touchstart', p.onUserScroll, { passive: true }],
+    [host, 'keydown', p.onUserScroll, false],
+    [clickTarget, 'click', p.onClick, true],
+  ];
+}
+
+/**
+ * Enable mouse drag-panning on a vertically scrollable element.
+ * @param {HTMLElement} element the overflow-y:auto container
+ * @param {object} [options] overrides for DEFAULTS, plus test hooks:
+ *   now(), raf(cb), caf(id), setTimeout(cb, ms), clearTimeout(id),
+ *   doc (event target for the one-shot click suppressor; default ownerDocument)
+ * @returns {() => void} teardown
+ */
+export function attachDragPan(element, options = {}) {
+  const opts = { ...DEFAULTS, ...options };
+  const doc = opts.doc || element.ownerDocument || null;
+  const p = createPanner(opts, doc);
+  const unbind = bind(panListeners(element, doc || element, p, (e) => {
+    p.reset();
+    if (!p.qualifies(e)) return;
+    p.begin(element, e);
+  }));
+  return function teardown() {
+    unbind();
+    p.teardown();
+    p.setClass(element, false);
+  };
+}
+
+/**
+ * Enable mouse drag-panning for every vertical scroll container under `root`.
+ * Each qualifying press pans the nearest ancestor of its target whose computed
+ * overflow-y is auto/scroll and whose content overflows; with none, the press
+ * is left alone. Same threshold, capture, momentum and click rules as
+ * attachDragPan. Extra test hook: getComputedStyle(el).
+ * @param {Document|HTMLElement} [root]
+ * @returns {() => void} teardown
+ */
+export function attachGlobalDragPan(root = document, options = {}) {
+  const opts = { ...DEFAULTS, ...options };
+  const doc = opts.doc || (root && root.nodeType === 9 ? root : root.ownerDocument) || null;
+  const getStyle = opts.getComputedStyle || defaultStyleGetter(doc);
+  const p = createPanner(opts, doc);
+  const unbind = bind(panListeners(root, doc || root, p, (e) => {
+    p.reset();
+    if (!p.qualifies(e)) return;
+    const el = findScrollableAncestor(e.target, root, getStyle);
+    if (el) p.begin(el, e);
+  }));
+  return function teardown() {
+    unbind();
+    const el = p.teardown();
+    if (el) p.setClass(el, false);
   };
 }

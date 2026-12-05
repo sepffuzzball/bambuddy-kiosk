@@ -248,6 +248,15 @@ button { cursor: pointer; }
 }
 .view-machines > .state-panel { grid-column: 1 / -1; }
 
+/* Every vertical scroll container: native touch pans vertically and the
+   gesture never chains to the (overflow:hidden, locked) page. app.js also
+   drag-pans these when touch arrives as an emulated mouse (pan.js). */
+.view-machines, .ams-list, .rows, .sheet-body, .picker-list {
+  touch-action: pan-y;
+  overscroll-behavior: contain;
+}
+.drag-panning { cursor: grabbing; user-select: none; -webkit-user-select: none; }
+
 .machine {
   display: flex; flex-direction: column;
   min-width: 0;
@@ -403,6 +412,26 @@ button { cursor: pointer; }
 .slot.is-bypass { border-color: rgba(121, 174, 232, 0.55); }
 .slot.is-bypass.is-empty { border-style: solid; }
 .slot.is-bypass.is-confirm { border-color: var(--accent); }
+/* AMS slot vs external bypass choice for a bypass position */
+.bypass-panel {
+  display: flex; flex-direction: column; gap: var(--s2);
+  margin-top: var(--s3); padding: var(--s3);
+  border-radius: var(--r2); border: 1px solid rgba(121, 174, 232, 0.45);
+  background: rgba(121, 174, 232, 0.06);
+}
+.dest-slots > .bypass-panel { margin-top: 0; }
+.bypass-panel-head { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
+.bypass-choice { flex-wrap: nowrap; }
+.bypass-choice .bypass-opt {
+  flex: 1 1 0; min-width: 0; min-height: 56px;
+  display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 2px;
+  padding: var(--s2) var(--s3);
+  font-family: var(--font); text-align: left;
+}
+.bypass-opt-label { font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.bypass-opt-sub { color: var(--muted); font-size: var(--fs-sm); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.bypass-opt.is-confirm { border-color: var(--accent); }
+.bypass-opt.is-confirm .bypass-opt-sub { color: var(--accent-hi); }
 .slot.is-missing { opacity: 0.45; cursor: default; }
 .slot.is-missing:hover { background: transparent; border-color: var(--line); }
 .slot.is-missing:active { transform: none; }
@@ -446,7 +475,6 @@ input::placeholder { color: #75736d; }
   overscroll-behavior: contain;
 }
 /* Set by pan.js while a mouse drag (labwc-emulated touch) is panning the list. */
-.rows.drag-panning { cursor: grabbing; user-select: none; -webkit-user-select: none; }
 .rows.drag-panning .row-main:hover { background: transparent; }
 .row {
   display: flex; align-items: center; gap: var(--s2);

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { attachDragPan, isPanExcluded, isOnScrollbar } from '../web/pan.js';
+import { attachDragPan, attachGlobalDragPan, findScrollableAncestor, isPanExcluded, isOnScrollbar } from '../web/pan.js';
 
 function makeTarget(extra = {}) {
   const handlers = new Map();
@@ -338,4 +338,135 @@ test('teardown removes listeners and state', () => {
   assert.equal(s.doc.handlerCount, 0);
   assert.equal(s.classes.size, 0);
   assert.equal(s.captured.size, 0);
+});
+
+/* ---------- attachGlobalDragPan ---------- */
+
+function el(tagName, parent, { overflowY = 'visible', scrollHeight = 0, clientHeight = 0, attrs = {} } = {}) {
+  const classes = new Set();
+  const captured = new Set();
+  return {
+    nodeType: 1,
+    tagName,
+    parentNode: parent,
+    overflowY,
+    scrollTop: 0,
+    scrollHeight,
+    clientHeight,
+    classes,
+    captured,
+    classList: { add: (c) => classes.add(c), remove: (c) => classes.delete(c) },
+    setPointerCapture: (id) => captured.add(id),
+    releasePointerCapture: (id) => captured.delete(id),
+    hasPointerCapture: (id) => captured.has(id),
+    hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrs, name),
+  };
+}
+
+function globalSetup() {
+  const doc = makeTarget({ nodeType: 9, parentNode: null });
+  const body = el('BODY', doc, { overflowY: 'hidden', scrollHeight: 600, clientHeight: 600 });
+  // sheet-body scrolls; inside it, a non-overflowing auto list and a hidden wrapper.
+  const sheetBody = el('DIV', body, { overflowY: 'auto', scrollHeight: 1500, clientHeight: 400 });
+  sheetBody.scrollTop = 50;
+  const shortList = el('UL', sheetBody, { overflowY: 'auto', scrollHeight: 200, clientHeight: 200 });
+  const row = el('LI', shortList);
+  const button = el('BUTTON', row);
+  const inner = el('DIV', sheetBody, { overflowY: 'scroll', scrollHeight: 900, clientHeight: 300 });
+  const innerRow = el('DIV', inner);
+  const plain = el('DIV', body, { overflowY: 'visible', scrollHeight: 2000, clientHeight: 100 });
+  const plainChild = el('SPAN', plain);
+  let clock = 0;
+  const detach = attachGlobalDragPan(doc, {
+    doc,
+    momentum: false,
+    getComputedStyle: (node) => ({ overflowY: node.overflowY }),
+    now: () => clock,
+    raf: () => 1,
+    caf: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  });
+  const fire = (type, fields) => doc.fire(type, ptr(type, fields));
+  const gdrag = (target, ys) => {
+    fire('pointerdown', { target, clientY: ys[0] });
+    const moves = ys.slice(1).map((y) => { clock += 16; return fire('pointermove', { target, clientY: y }); });
+    clock += 16;
+    fire('pointerup', { target, clientY: ys[ys.length - 1] });
+    return moves;
+  };
+  return { doc, body, sheetBody, shortList, row, button, inner, innerRow, plain, plainChild, detach, fire, gdrag };
+}
+
+test('findScrollableAncestor picks the nearest overflowing auto/scroll ancestor', () => {
+  const g = globalSetup();
+  const style = (node) => ({ overflowY: node.overflowY });
+  assert.equal(findScrollableAncestor(g.innerRow, g.doc, style), g.inner);
+  assert.equal(findScrollableAncestor(g.button, g.doc, style), g.sheetBody, 'non-overflowing list is skipped');
+  assert.equal(findScrollableAncestor(g.plainChild, g.doc, style), null, 'overflow visible and hidden body never pan');
+  g.detach();
+});
+
+test('global pan scrolls the nearest scrollable ancestor only', () => {
+  const g = globalSetup();
+  g.gdrag(g.innerRow, [300, 260]);
+  assert.equal(g.inner.scrollTop, 40);
+  assert.equal(g.sheetBody.scrollTop, 50, 'outer scroller untouched');
+  assert.equal(g.inner.classes.size, 0, 'class removed after release');
+  g.detach();
+});
+
+test('global pan skips a non-overflowing ancestor and pans the sheet body', () => {
+  const g = globalSetup();
+  const moves = g.gdrag(g.row, [300, 250]);
+  assert.equal(moves[0].prevented, true);
+  assert.equal(g.sheetBody.scrollTop, 100);
+  assert.equal(g.shortList.scrollTop, 0);
+  g.detach();
+});
+
+test('global pan does nothing without a scrollable ancestor', () => {
+  const g = globalSetup();
+  const moves = g.gdrag(g.plainChild, [300, 200]);
+  assert.equal(moves[0].prevented, false);
+  assert.equal(g.plain.scrollTop, 0);
+  assert.equal(g.body.scrollTop, 0);
+  assert.equal(g.doc.fire('click', click(g.plainChild)).prevented, false);
+  g.detach();
+});
+
+test('global drag from a button in a sheet suppresses exactly one click; taps still click', () => {
+  const g = globalSetup();
+  g.fire('pointerdown', { target: g.button, clientY: 300 });
+  g.fire('pointermove', { target: g.button, clientY: 298 });
+  assert.equal(g.sheetBody.captured.size, 0, 'no capture before threshold');
+  const m = g.fire('pointermove', { target: g.sheetBody, clientY: 270 });
+  assert.equal(m.prevented, true);
+  assert.ok(g.sheetBody.captured.has(1));
+  assert.ok(g.sheetBody.classes.has('drag-panning'));
+  g.fire('pointerup', { target: g.sheetBody, clientY: 270 });
+  assert.equal(g.sheetBody.scrollTop, 80);
+  assert.equal(g.sheetBody.captured.size, 0);
+  assert.equal(g.sheetBody.classes.has('drag-panning'), false);
+  assert.equal(g.doc.fire('click', click(g.button)).prevented, true);
+  assert.equal(g.doc.fire('click', click(g.button)).prevented, false, 'only one click is suppressed');
+
+  g.gdrag(g.button, [300, 304]);
+  assert.equal(g.sheetBody.scrollTop, 80);
+  assert.equal(g.doc.fire('click', click(g.button)).prevented, false, 'tap is a click');
+  g.detach();
+});
+
+test('global pan respects exclusions and the touch/untrusted rules', () => {
+  const g = globalSetup();
+  const input = el('INPUT', g.sheetBody);
+  for (const [target, fields] of [[input, {}], [g.row, { pointerType: 'touch' }], [g.row, { isTrusted: false }], [g.row, { button: 2 }]]) {
+    g.fire('pointerdown', { target, clientY: 300, ...fields });
+    const m = g.fire('pointermove', { target, clientY: 200, ...fields });
+    g.fire('pointerup', { target, clientY: 200, ...fields });
+    assert.equal(m.prevented, false);
+    assert.equal(g.sheetBody.scrollTop, 50);
+  }
+  g.detach();
+  assert.equal(g.doc.handlerCount, 0);
 });
