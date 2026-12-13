@@ -91,7 +91,8 @@ browser on the LAN never triggers them.
 The kiosk service runs unprivileged as `bambuddy` with `NoNewPrivileges=true`,
 so it cannot call sudo. Privileged work instead goes through a root systemd
 template unit started over D-Bus, authorised by a narrow polkit rule that lets
-`bambuddy` start exactly `bambuddy-kiosk-action@{poweroff,reboot,app-stop,app-restart}.service`
+`bambuddy` start exactly
+`bambuddy-kiosk-action@{poweroff,reboot,app-stop,app-restart,display-off,display-on}.service`
 - nothing else, and no stop/restart of other units.
 
 Native Pi install (the script ships in the repo; no extra install step for it):
@@ -114,6 +115,48 @@ What each action does (`POST /api/system/<action>`, empty JSON `{}` body):
 | `app-stop` | **Shutdown App**: closes only the kiosk Chromium window (matched on its `--user-data-dir=...bambuddy-kiosk/chromium` argument). All services keep running and the Pi drops to the plain desktop. |
 
 The API reports availability via `GET /api/system` -> `{"actions": true|false}`.
+
+### Display power control
+
+Optional, opt-in: the kiosk Settings modal can turn the kiosk screen off (and
+back on) after an idle period. Like system actions it is gated by
+`KIOSK_DISPLAY_CONTROL=1` **and** a loopback request - a remote browser never
+triggers it. The screen is put to sleep with **DPMS** via `wlopm` (it keeps the
+output enabled, so touch input still reaches Chromium - never use
+`wlr-randr --off`), and the idle threshold comes from
+`KIOSK_DISPLAY_IDLE_MINUTES` (1..240, default 15; clamped, non-integer -> 15).
+
+Native Pi only: the display belongs to the `pi` user's labwc Wayland session,
+not to the `bambuddy` service, so the root action unit resolves the `pi`
+user's Wayland socket and runs `wlopm` as that user. This has no effect under
+Docker.
+
+```sh
+# Required helper (once):
+sudo apt install wlopm
+```
+
+The action is authorised by the same polkit rule as system actions, so if that
+rule is ever updated it must be re-installed (this file is not auto-deployed):
+
+```sh
+sudo install -m 0644 deploy/50-bambuddy-kiosk-actions.rules /etc/polkit-1/rules.d/
+```
+
+If Pi OS screen blanking is enabled (e.g. a `swayidle` autostart that calls
+`wlr-randr`/`swaymsg output ... dpms`), disable it so the desktop never fights
+the kiosk for the display. Disable swayidle or remove its `dpms` command, then
+restart the session.
+
+| Variable | Meaning |
+|---|---|
+| `KIOSK_DISPLAY_CONTROL` | `0` default. Set `1` on the native Pi install to enable the Settings modal's screen-off/on actions. |
+| `KIOSK_DISPLAY_IDLE_MINUTES` | `15` default. Minutes of inactivity before the screen is turned off; clamped to 1..240, non-integer -> 15. |
+
+`GET /api/system` also reports the display capability and idle threshold as
+`{"actions": bool, "display": bool, "displayIdleMinutes": int}`. The actions
+endpoint is `POST /api/display/<on|off>` (empty JSON `{}`), returning 200
+`{"ok": true, "display": "<state>"}` or 502 `{"error": "display control failed"}`.
 
 ### BAMBUddy integration and scope
 

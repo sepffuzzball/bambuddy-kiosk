@@ -19,8 +19,68 @@ case "${1-}" in
     # the underlying services.
     pkill -TERM -u "${KIOSK_USER:-pi}" -f -- '--user-data-dir=[^ ]*bambuddy-kiosk/chromium' || true
     ;;
+  display-off|display-on)
+    # DPMS off/on for the display the kiosk runs on, which belongs to the
+    # KIOSK_USER (default pi) labwc Wayland session. We keep the output
+    # enabled (DPMS only) so touch input still reaches Chromium - never use
+    # wlr-randr --off. Display work is privileged, so it runs as the session
+    # user; resolve the switch-user tool and require the wlopm helper.
+    kiosk_user="${KIOSK_USER:-pi}"
+    uid="$(id -u "$kiosk_user")"
+    runtime_dir="/run/user/${uid}"
+    home="$(getent passwd "$kiosk_user" 2>/dev/null | cut -d: -f6)"
+    [ -n "$home" ] || home="/home/${kiosk_user}"
+
+    # Pick the Wayland socket: WAYLAND_DISPLAY if set and present, else the
+    # first wayland-[0-9]* socket (never a .lock) in the runtime dir.
+    wayland=""
+    if [ -n "${WAYLAND_DISPLAY-}" ] && [ -S "${runtime_dir}/${WAYLAND_DISPLAY}" ]; then
+      wayland="${WAYLAND_DISPLAY}"
+    else
+      for _sock in "${runtime_dir}"/wayland-[0-9]*; do
+        if [ -S "$_sock" ]; then
+          wayland="$(basename "$_sock")"
+          break
+        fi
+      done
+    fi
+    if [ -z "$wayland" ]; then
+      echo "bambuddy-kiosk-action: no Wayland socket in ${runtime_dir}" >&2
+      exit 69
+    fi
+
+    if ! command -v wlopm >/dev/null 2>&1; then
+      echo "bambuddy-kiosk-action: wlopm not found (install with: sudo apt install wlopm)" >&2
+      exit 69
+    fi
+
+    # Resolve the switch-user tool. runuser is often only in /usr/sbin, which
+    # is not on a service's minimal PATH, so the /usr/sbin/runuser fallback
+    # matters; a missing runuser degrades to sudo -u so the operation still
+    # runs as the session user.
+    switch_tool=""
+    if command -v runuser >/dev/null 2>&1; then
+      switch_tool="runuser"
+    elif [ -x /usr/sbin/runuser ]; then
+      switch_tool="/usr/sbin/runuser"
+    fi
+
+    verb="${1}"
+    flag="--off"
+    [ "$verb" = "display-on" ] && flag="--on"
+
+    if [ -n "$switch_tool" ]; then
+      "$switch_tool" -u "$kiosk_user" -- env \
+        HOME="$home" XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland" \
+        wlopm "$flag" '*'
+    else
+      sudo -u "$kiosk_user" env \
+        HOME="$home" XDG_RUNTIME_DIR="$runtime_dir" WAYLAND_DISPLAY="$wayland" \
+        wlopm "$flag" '*'
+    fi
+    ;;
   *)
-    echo "usage: bambuddy-kiosk-action {poweroff|reboot|app-stop|app-restart}" >&2
+    echo "usage: bambuddy-kiosk-action {poweroff|reboot|app-stop|app-restart|display-off|display-on}" >&2
     exit 64
     ;;
 esac

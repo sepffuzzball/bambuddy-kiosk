@@ -1013,6 +1013,11 @@ def api_scan():
 _SYSTEM_ACTIONS = ("poweroff", "reboot", "app-stop", "app-restart")
 _SYSTEM_ACTION_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 
+# Display power control (DPMS off/on via the root action unit). Shared lock so
+# concurrent display requests are applied one at a time, keeping off/on ordered.
+_DISPLAY_STATES = ("on", "off")
+_DISPLAY_LOCK = threading.Lock()
+
 
 def _system_actions_enabled() -> bool:
     """System actions require the explicit env opt-in."""
@@ -1032,6 +1037,51 @@ def _system_actions_available() -> bool:
 def _systemctl():
     """Absolute systemctl path resolved at call time, with a static fallback."""
     return shutil.which("systemctl") or "/usr/bin/systemctl"
+
+
+def _display_control_enabled() -> bool:
+    """Display power control requires the explicit env opt-in."""
+    return os.environ.get("KIOSK_DISPLAY_CONTROL") == "1"
+
+
+def _display_control_available() -> bool:
+    return _display_control_enabled() and _request_loopback()
+
+
+def _display_idle_minutes() -> int:
+    """The display sleep threshold in minutes, clamped to 1..240.
+
+    A non-integer or unset value falls back to 15 (the default); out-of-range
+    values are clamped rather than rejected so a bad env var never disables the
+    screen saver silently in a dangerous way.
+    """
+    try:
+        value = int(os.environ.get("KIOSK_DISPLAY_IDLE_MINUTES", "15"))
+    except (TypeError, ValueError):
+        return 15
+    return min(max(value, 1), 240)
+
+
+def _run_display_action(state: str) -> bool:
+    """Start the display action unit via systemctl; True on a clean spawn.
+
+    Runs blocking (no ``--no-block``) so an on/off sequence applies strictly in
+    request order - the shared ``_DISPLAY_LOCK`` ensures only one runs at a
+    time. Never raises, never leaks the underlying output: the caller maps any
+    failure to a single fixed error string.
+    """
+    argv = ["systemctl", "start", f"bambuddy-kiosk-action@display-{state}.service"]
+    try:
+        completed = subprocess.run(
+            [_systemctl()] + argv[1:],
+            timeout=10,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except Exception:
+        return False
+    return completed.returncode == 0
 
 
 def _system_action_unit(action: str) -> str:
@@ -1060,7 +1110,34 @@ def _run_system_action(action: str) -> bool:
 
 @app.route("/api/system", methods=["GET"])
 def api_system():
-    return jsonify({"actions": _system_actions_available()})
+    return jsonify({
+        "actions": _system_actions_available(),
+        "display": _display_control_available(),
+        "displayIdleMinutes": _display_idle_minutes(),
+    })
+
+
+@app.route("/api/display/<state>", methods=["POST"])
+def api_display(state):
+    if state not in _DISPLAY_STATES:
+        return _err("not found", 404)
+    origin_err = _check_origin()
+    if origin_err:
+        return origin_err
+    if not _display_control_available():
+        return _err("display control is disabled", 403)
+    data, err = _require_json()
+    if err:
+        return err
+    err = _reject_unknown(data, ())
+    if err:
+        return err
+    with _DISPLAY_LOCK:
+        ok = _run_display_action(state)
+    if not ok:
+        _LOGGER.error("display control failure: %s", state)
+        return _err("display control failed", 502)
+    return jsonify({"ok": True, "display": state})
 
 
 @app.route("/api/system/<action>", methods=["POST"])

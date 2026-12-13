@@ -1150,6 +1150,7 @@ input::placeholder { color: var(--muted); opacity: 0.85; }
 
 .sheet.is-settings { width: min(680px, 100%); }
 .settings-field { display: flex; flex-direction: column; gap: var(--s2); max-width: 420px; }
+.settings-field + .settings-field { margin-top: var(--s5); }
 .select-wrap { position: relative; display: block; }
 .select-wrap::after {
   content: ""; position: absolute; right: 20px; top: 50%; width: 10px; height: 10px; margin-top: -8px;

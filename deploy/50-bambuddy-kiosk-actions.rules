@@ -11,7 +11,7 @@ polkit.addRule(function(action, subject) {
     }
     var unit = action.lookup("unit");
     var verb = action.lookup("verb");
-    if (!/^bambuddy-kiosk-action@(poweroff|reboot|app-stop|app-restart)\.service$/.test(unit)) {
+    if (!/^bambuddy-kiosk-action@(poweroff|reboot|app-stop|app-restart|display-off|display-on)\.service$/.test(unit)) {
         return;
     }
     if (verb !== "start") {

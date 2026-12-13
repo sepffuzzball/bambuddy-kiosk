@@ -14,6 +14,7 @@ import {
 import {
   SYSTEM_ACTIONS, HEALTH_INTERVAL_MS, confirmGate, healthWatch,
 } from './system.js';
+import { TICK_MS as DISPLAY_TICK_MS, createDisplayController, idleMsFrom } from './display.js';
 
 const POLL_MS = 3000;
 const POLL_ERROR_MS = 6000;
@@ -264,9 +265,11 @@ async function poll() {
     state.error = null;
     state.lastOk = Date.now();
     applyState(data);
+    observeDisplay(data.printers);
   } catch (err) {
     state.error = err;
     if (!state.data) renderMachines();
+    observeDisplay(null);
   } finally {
     pollInFlight = false;
     renderConn();
@@ -1954,12 +1957,13 @@ function svgIcon(name) {
 function openSettings() {
   const gate = confirmGate();
   // avail: 'loading' | 'yes' | 'no' | 'error'
-  const st = { avail: 'loading', error: '', timer: 0 };
+  const st = { avail: 'loading', error: '', timer: 0, sleepMinutes: null };
 
   async function loadAvailability() {
     try {
       const res = await api('/api/system');
       st.avail = res && res.actions === true ? 'yes' : 'no';
+      st.sleepMinutes = res && res.display === true ? idleMsFrom(res.displayIdleMinutes) / 60000 : null;
     } catch {
       st.avail = 'error';
     }
@@ -2025,10 +2029,16 @@ function openSettings() {
         onchange: (e) => applyTheme(e.target.value),
       }, THEMES.map((t) => h('option', { value: t.id, text: t.label })));
       select.value = currentTheme();
-      return h('div', { class: 'settings-field' },
-        h('label', { class: 'label', for: 'theme-select', text: 'Theme' }),
-        h('span', { class: 'select-wrap' }, select),
-        h('p', { class: 'settings-hint', text: 'Applies right away and is remembered on this screen.' }));
+      const n = st.sleepMinutes;
+      return [
+        h('div', { class: 'settings-field' },
+          h('label', { class: 'label', for: 'theme-select', text: 'Theme' }),
+          h('span', { class: 'select-wrap' }, select),
+          h('p', { class: 'settings-hint', text: 'Applies right away and is remembered on this screen.' })),
+        n == null ? null : h('div', { class: 'settings-field' },
+          h('span', { class: 'label', text: 'Screen' }),
+          h('p', { class: 'settings-hint', 'data-role': 'screen-sleep', text: `Screen sleeps after ${n} min of inactivity when no print is running` })),
+      ];
     },
     foot() {
       const now = Date.now();
@@ -2120,6 +2130,101 @@ async function watchRestart(el) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Screen sleep / wake                                                 */
+/* ------------------------------------------------------------------ */
+
+// Only when /api/system says this browser drives the physical screen (the kiosk
+// itself). Policy lives in display.js; this wires events, polls and the tab switch.
+let display = null;
+const DISPLAY_INIT_RETRY_MS = 30000;
+const WAKE_RELEASE_MS = 600; // a wake gesture ends this long after the release...
+const WAKE_STUCK_MS = 5000; // ...or is abandoned if no release ever arrives
+
+function sendDisplay(target) {
+  return api(`/api/display/${target}`, { method: 'POST', body: {}, timeout: 5000 });
+}
+
+async function initDisplay() {
+  let res;
+  try {
+    res = await api('/api/system');
+  } catch {
+    setTimeout(initDisplay, DISPLAY_INIT_RETRY_MS);
+    return;
+  }
+  if (!res || res.display !== true || display) return;
+  display = createDisplayController({
+    idleMs: idleMsFrom(res.displayIdleMinutes),
+    now: () => performance.now(),
+    send: sendDisplay,
+    canSleep: () => !sysOverlayEl,
+  });
+  display.activity(); // a screen left dark by a previous run comes back
+  if (state.data && !state.error) display.observe(state.data.printers); // baseline
+  setInterval(() => display.tick(), DISPLAY_TICK_MS);
+}
+
+function observeDisplay(printers) {
+  if (!display) return;
+  const { starts } = display.observe(printers);
+  // a new print: show it (an open sheet stays as it is, on top)
+  if (starts.length && state.view !== 'machines') setView('machines');
+}
+
+// The touch that wakes a dark screen must not also press whatever is under it:
+// swallow that one gesture, from the press to its click (or shortly after release).
+const wake = { active: false, since: 0, timer: 0 };
+
+function swallow(e) {
+  e.preventDefault();
+  e.stopImmediatePropagation();
+}
+
+function endWake() {
+  clearTimeout(wake.timer);
+  wake.active = false;
+}
+
+function onWakePress(e) {
+  if (wake.active) {
+    if (performance.now() - wake.since < WAKE_STUCK_MS) {
+      swallow(e);
+      return;
+    }
+    endWake();
+  }
+  if (!display) return;
+  if (display.asleep) {
+    wake.active = true;
+    wake.since = performance.now();
+    clearTimeout(wake.timer);
+    swallow(e);
+  }
+  display.activity();
+}
+
+function onWakeRelease(e) {
+  if (!wake.active) return;
+  swallow(e);
+  clearTimeout(wake.timer);
+  wake.timer = setTimeout(endWake, WAKE_RELEASE_MS);
+}
+
+function onWakeClick(e) {
+  if (!wake.active) return;
+  swallow(e);
+  endWake();
+}
+
+const WAKE_OPTS = { capture: true, passive: false };
+for (const type of ['pointerdown', 'mousedown', 'touchstart']) window.addEventListener(type, onWakePress, WAKE_OPTS);
+for (const type of ['pointerup', 'mouseup', 'touchend', 'pointercancel', 'touchcancel']) window.addEventListener(type, onWakeRelease, WAKE_OPTS);
+window.addEventListener('click', onWakeClick, WAKE_OPTS);
+// keys and wheel wake the screen but are still handled normally (a scan still routes)
+window.addEventListener('keydown', () => display?.activity(), true);
+window.addEventListener('wheel', () => display?.activity(), { capture: true, passive: true });
+
+/* ------------------------------------------------------------------ */
 /* Scanner                                                             */
 /* ------------------------------------------------------------------ */
 
@@ -2137,6 +2242,7 @@ function describeCode(code) {
 }
 
 attachScanner(window, (code, ctx) => {
+  display?.activity();
   if (sysOverlayEl) return; // shutting down / restarting: nothing to route to
   flash();
   if (current?.busy) {
@@ -2232,3 +2338,4 @@ renderInventory();
 renderLocations();
 renderConn();
 poll();
+initDisplay();

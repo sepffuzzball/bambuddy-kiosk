@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1086,24 +1087,36 @@ class SystemActionsTest(FacadeTestCase):
     def test_capabilities_flag_off(self):
         resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json(), {"actions": False})
+        self.assertEqual(
+            resp.get_json(),
+            {"actions": False, "display": False, "displayIdleMinutes": 15},
+        )
 
     def test_capabilities_flag_on_loopback(self):
         self._enable()
         resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json(), {"actions": True})
+        self.assertEqual(
+            resp.get_json(),
+            {"actions": True, "display": False, "displayIdleMinutes": 15},
+        )
 
     def test_capabilities_flag_on_non_loopback(self):
         self._enable(loopback=False)
         resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "192.0.2.10"})
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.get_json(), {"actions": False})
+        self.assertEqual(
+            resp.get_json(),
+            {"actions": False, "display": False, "displayIdleMinutes": 15},
+        )
 
     def test_capabilities_ipv6_loopback(self):
         self._enable()
         resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "::1"})
-        self.assertEqual(resp.get_json(), {"actions": True})
+        self.assertEqual(
+            resp.get_json(),
+            {"actions": True, "display": False, "displayIdleMinutes": 15},
+        )
 
     def test_disabled_post_is_403_and_runs_nothing(self):
         # Flag off: a loopback POST must not spawn anything.
@@ -1222,6 +1235,251 @@ class SystemActionsTest(FacadeTestCase):
             resp = self._post_action("poweroff", {"REMOTE_ADDR": "127.0.0.1"})
             self.assertEqual(resp.status_code, 202)
             run.assert_called_once()
+
+
+# --------------------------------------------------------------------------- #
+# Display power control                                                        #
+# --------------------------------------------------------------------------- #
+
+
+class DisplayControlTest(FacadeTestCase):
+    def _enable_display(self, loopback=True):
+        os.environ["KIOSK_DISPLAY_CONTROL"] = "1"
+        return {"REMOTE_ADDR": "127.0.0.1" if loopback else "192.0.2.10"}
+
+    def _post_display(self, state, environ=None):
+        return self.client.post(
+            f"/api/display/{state}",
+            data="{}",
+            content_type="application/json",
+            environ_base=environ or {},
+        )
+
+    def test_capabilities_display_flag_off(self):
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIs(data["actions"], False)
+        self.assertIs(data["display"], False)
+        self.assertEqual(data["displayIdleMinutes"], 15)
+
+    def test_capabilities_display_flag_on_loopback(self):
+        self._enable_display()
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertIs(data["display"], True)
+        self.assertIs(data["actions"], False)
+        self.assertEqual(data["displayIdleMinutes"], 15)
+
+    def test_capabilities_display_flag_on_non_loopback(self):
+        self._enable_display(loopback=False)
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "192.0.2.10"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIs(resp.get_json()["display"], False)
+
+    def test_capabilities_display_ipv6_loopback(self):
+        self._enable_display()
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "::1"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertIs(resp.get_json()["display"], True)
+
+    def test_idle_minutes_default(self):
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.get_json()["displayIdleMinutes"], 15)
+
+    def test_idle_minutes_parsed(self):
+        os.environ["KIOSK_DISPLAY_IDLE_MINUTES"] = "30"
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.get_json()["displayIdleMinutes"], 30)
+
+    def test_idle_minutes_clamp_low(self):
+        os.environ["KIOSK_DISPLAY_IDLE_MINUTES"] = "0"
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.get_json()["displayIdleMinutes"], 1)
+
+    def test_idle_minutes_clamp_high(self):
+        os.environ["KIOSK_DISPLAY_IDLE_MINUTES"] = "300"
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.get_json()["displayIdleMinutes"], 240)
+
+    def test_idle_minutes_invalid_falls_back_to_default(self):
+        os.environ["KIOSK_DISPLAY_IDLE_MINUTES"] = "abc"
+        resp = self.client.get("/api/system", environ_base={"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.get_json()["displayIdleMinutes"], 15)
+
+    def test_unknown_state_404(self):
+        self._enable_display()
+        for state in ("foo", "On", "display-on"):
+            resp = self._post_display(state, {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 404, state)
+
+    def test_disabled_post_is_403_and_runs_nothing(self):
+        # Flag off: a loopback POST must not spawn anything.
+        with mock.patch("app.subprocess.run") as run:
+            resp = self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(resp.get_json(), {"error": "display control is disabled"})
+            run.assert_not_called()
+
+    def test_non_loopback_post_is_403(self):
+        self._enable_display(loopback=False)
+        with mock.patch("app.subprocess.run") as run:
+            resp = self._post_display("off", {"REMOTE_ADDR": "192.0.2.10"})
+            self.assertEqual(resp.status_code, 403)
+            self.assertEqual(resp.get_json(), {"error": "display control is disabled"})
+            run.assert_not_called()
+
+    def test_cross_origin_post_rejected(self):
+        self._enable_display()
+        with mock.patch("app.subprocess.run") as run:
+            resp = self.client.post(
+                "/api/display/on",
+                data="{}",
+                content_type="application/json",
+                environ_base={"REMOTE_ADDR": "127.0.0.1"},
+                headers={"Origin": "http://evil"},
+            )
+            self.assertEqual(resp.status_code, 403)
+            self.assertIn("error", resp.get_json())
+            run.assert_not_called()
+
+    def test_requires_json(self):
+        self._enable_display()
+        resp = self.client.post(
+            "/api/display/on", data="{}", environ_base={"REMOTE_ADDR": "127.0.0.1"}
+        )
+        self.assertEqual(resp.status_code, 415)
+
+    def test_rejects_unknown_body_fields(self):
+        self._enable_display()
+        resp = self.client.post(
+            "/api/display/on",
+            data=json.dumps({"force": True}),
+            content_type="application/json",
+            environ_base={"REMOTE_ADDR": "127.0.0.1"},
+        )
+        self.assertEqual(resp.status_code, 400)
+
+    def test_success_200_exact_argv_on(self):
+        self._enable_display()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            resp = self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json(), {"ok": True, "display": "on"})
+            self.assertEqual(run.call_count, 1)
+            args, kwargs = run.call_args
+            self.assertEqual(
+                args[0],
+                [mock.ANY, "start", "bambuddy-kiosk-action@display-on.service"],
+            )
+            self.assertEqual(kwargs["timeout"], 10)
+            self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+            self.assertIs(kwargs["check"], False)
+
+    def test_success_200_exact_argv_off_no_no_block(self):
+        self._enable_display()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            resp = self._post_display("off", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json(), {"ok": True, "display": "off"})
+            self.assertEqual(run.call_count, 1)
+            args, _ = run.call_args
+            self.assertEqual(
+                args[0],
+                [mock.ANY, "start", "bambuddy-kiosk-action@display-off.service"],
+            )
+            self.assertNotIn("--no-block", args[0])
+
+    def test_systemctl_path_absolute(self):
+        self._enable_display()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+            argv = run.call_args[0][0]
+            self.assertTrue(os.path.isabs(argv[0]), argv[0])
+            self.assertTrue(argv[0].endswith("systemctl"))
+
+    def test_failure_502_fixed_message_no_output_leak(self):
+        self._enable_display()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=3, stdout="unit is masked\n", stderr="boom\n")
+            with self.assertLogs("bambuddy_kiosk", level="ERROR") as logs:
+                resp = self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 502)
+        body = resp.get_data(as_text=True)
+        self.assertEqual(resp.get_json(), {"error": "display control failed"})
+        self.assertNotIn("boom", body)
+        self.assertNotIn("masked", body)
+        self.assertTrue(any("display control failure" in record for record in logs.output))
+
+    def test_exception_502_no_output_leak(self):
+        self._enable_display()
+        with mock.patch("app.subprocess.run", side_effect=OSError("no systemctl")):
+            with self.assertLogs("bambuddy_kiosk", level="ERROR") as logs:
+                resp = self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 502)
+        body = resp.get_data(as_text=True)
+        self.assertEqual(resp.get_json(), {"error": "display control failed"})
+        self.assertNotIn("no systemctl", body)
+        self.assertTrue(any("display control failure" in record for record in logs.output))
+
+    def test_timeout_502(self):
+        self._enable_display()
+        with mock.patch("app.subprocess.run", side_effect=subprocess.TimeoutExpired("systemctl", 10)):
+            with self.assertLogs("bambuddy_kiosk", level="ERROR") as logs:
+                resp = self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.get_json(), {"error": "display control failed"})
+        self.assertTrue(any("display control failure" in record for record in logs.output))
+
+    def test_demo_mode_does_not_bypass_gating(self):
+        self._make_demo()
+        with mock.patch("app.subprocess.run") as run:
+            resp = self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 403)
+            run.assert_not_called()
+        self._make_demo()
+        self._enable_display()
+        with mock.patch("app.subprocess.run") as run:
+            run.return_value = mock.Mock(returncode=0)
+            resp = self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json(), {"ok": True, "display": "on"})
+            run.assert_called_once()
+
+    def test_display_requests_serialized_by_lock(self):
+        self._enable_display()
+        state = {"active": 0, "max_active": 0, "calls": 0}
+
+        def fake_run(*args, **kwargs):
+            state["calls"] += 1
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+            time.sleep(0.05)
+            state["active"] -= 1
+            return mock.Mock(returncode=0)
+
+        with mock.patch("app.subprocess.run", side_effect=fake_run):
+            results = []
+
+            def do_post():
+                results.append(self._post_display("on", {"REMOTE_ADDR": "127.0.0.1"}))
+
+            threads = [threading.Thread(target=do_post) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(state["calls"], 3)
+        self.assertEqual(state["max_active"], 1)
+        for resp in results:
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.get_json(), {"ok": True, "display": "on"})
 
 
 if __name__ == "__main__":

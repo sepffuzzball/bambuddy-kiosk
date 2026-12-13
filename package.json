@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.mjs && .venv/bin/python -m unittest discover -s tests -p 'test_*.py'",
+    "test": "node --test tests/*.test.mjs && .venv/bin/python -m unittest discover -s tests -p 'test_*.py' && sh tests/stub-bambuddy-kiosk-action.sh",
     "test:ui": "node --test tests/*.test.mjs"
   }
 }
