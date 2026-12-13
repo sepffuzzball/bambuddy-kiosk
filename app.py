@@ -824,6 +824,49 @@ def api_thumbnail(printer_id):
 # --------------------------------------------------------------------------- #
 
 
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _is_hex_color(value: str) -> bool:
+    """Whether ``value`` is a ``#RRGGBB``/``#RRGGBBAA`` hex colour string."""
+    s = value.strip()
+    if s.startswith("#"):
+        s = s[1:]
+    return len(s) in (6, 8) and all(c in _HEX_DIGITS for c in s)
+
+
+def _label_agent_payload(kind: str, ident: int, name: str, item: dict) -> dict:
+    """Build the JSON body sent to the label agent.
+
+    Location requests carry only ``{kind, id, name}``. Spool requests also
+    forward ``brand``, ``material`` and ``color`` when the spool has them; the
+    ``color`` value is the spool's ``colorName``, falling back to the
+    spool's ``color`` only when that is a non-hex word. Missing optional fields
+    are simply omitted.
+    """
+    payload = {"kind": kind, "id": ident, "name": name}
+    if kind != "spool":
+        return payload
+
+    brand = item.get("brand")
+    if isinstance(brand, str) and brand.strip():
+        payload["brand"] = brand.strip()
+
+    material = item.get("material")
+    if isinstance(material, str) and material.strip():
+        payload["material"] = material.strip()
+
+    color = item.get("colorName")
+    if not (isinstance(color, str) and color.strip()):
+        color = item.get("color")
+        if not (isinstance(color, str) and color.strip() and not _is_hex_color(color)):
+            color = None
+    if isinstance(color, str) and color.strip():
+        payload["color"] = color.strip()
+
+    return payload
+
+
 @app.route("/api/labels", methods=["POST"])
 def api_label():
     origin_err = _check_origin()
@@ -867,7 +910,7 @@ def api_label():
         response = requests.post(
             url,
             headers={"Authorization": "Bearer " + token},
-            json={"kind": kind, "id": ident, "name": name},
+            json=_label_agent_payload(kind, ident, name, item),
             timeout=_label_timeout(),
             allow_redirects=False,
         )

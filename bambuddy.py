@@ -939,12 +939,24 @@ class Live:
 
     def _build_spool(self, row: dict) -> dict:
         spool_id = _coerce_int(row.get("id"), "spool.id")
+        brand = row.get("brand")
+        if not isinstance(brand, str) or not brand.strip():
+            brand = None
+        else:
+            brand = brand.strip()
+        color_name = row.get("color_name")
+        if not isinstance(color_name, str) or not color_name.strip():
+            color_name = None
+        else:
+            color_name = color_name.strip()
         if spool_id is None:
             # Defensive: skip rows without an id rather than emitting None keys.
             return {
                 "id": None,
                 "name": _spool_title(row),
+                "brand": brand,
                 "material": str(row.get("material") or ""),
+                "colorName": color_name,
                 "color": _normalize_hex_color(row.get("rgba")) or _normalize_hex_color(row.get("color_name")),
                 "location": None,
             }
@@ -954,7 +966,9 @@ class Live:
         return {
             "id": spool_id,
             "name": _spool_title(row),
+            "brand": brand,
             "material": str(row.get("material") or ""),
+            "colorName": color_name,
             "color": color,
             "location": row.get("storage_location") or None,
         }

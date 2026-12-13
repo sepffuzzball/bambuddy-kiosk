@@ -54,7 +54,11 @@ TEXT_FONT_SIZE = 22               # location label name size (unchanged legacy l
 SPOOL_NAME_FONT_SIZE = 28         # bold spool band name size
 
 # Spool layout: QR pinned to the left with a quiet zone of exactly
-# QUIET_ZONE_MODULES module widths, big id number in a circle at the right.
+# QUIET_ZONE_MODULES module widths; to its right a right column carries (from
+# top to bottom) the brand band, the spool-number circle and the material text,
+# and a full-width black band at the bottom carries the colour name. The QR is
+# locked: its module scale and bounding box never change, only the fields that
+# are printed around it do.
 SPOOL_QR_MAX_SCALE = 6            # cap the module scale so the QR stays compact
 SPOOL_QR_CIRCLE_GAP = 8           # minimum white gap between QR block and circle
 SPOOL_BAND_GAP_TOP = 4            # white gap between the circle region and the band
@@ -63,9 +67,17 @@ SPOOL_CIRCLE_STROKE_WIDTH = 4     # circle outline width (px)
 SPOOL_CIRCLE_TEXT_PAD = 4         # min white gap between the digits and the ring
 SPOOL_NUMBER_MIN_FONT_SIZE = 8    # font search floor; always fits the circle
 SPOOL_BAND_TEXT_INSET = 8         # side padding for the band name
+SPOOL_BRAND_FONT_SIZE = 22        # brand band text (slightly smaller than the band)
+SPOOL_MATERIAL_FONT_SIZE = 18     # material text (slightly smaller than brand)
+SPOOL_BRAND_BAND_PAD = 3          # vertical padding inside the brand band
+SPOOL_LAYOUT_GAP = 3              # min white gap between material text and the band
+SPOOL_CIRCLE_RADIUS = 46          # fixed outer-edge radius for the id circle (smaller)
+SPOOL_NUMBER_FONT_SIZE = 28       # base bold id font: 3 digits fit, shrink for 4+
+SPOOL_RIGHT_COLUMN_GAP = 6        # gap between brand band/circle and circle/material
 
 # Input bounds.
 MAX_NAME_CHARS = 60               # hard cap on the stored/rendered name
+MAX_LABEL_FIELD_CHARS = 64        # hard cap on the optional brand/material/color
 MAX_ID = 2_147_483_647             # cap on the spool/location id (10 digits)
 MAX_CONTENT_LENGTH = 8 * 1024      # hard cap on the request body
 MAX_TEXT_WIDTH = IMAGE_WIDTH - 16  # pixels available for the name before wrap
@@ -179,10 +191,33 @@ def _parse_positive_id(raw_id) -> int:
     return value
 
 
-def _validate_payload(payload) -> tuple[str, int, str]:
+def _clean_optional_text(value, field: str) -> str | None:
+    """Normalize an optional ``brand``/``material``/``color`` field.
+
+    Absent or null fields yield None. A present non-string rejects with the
+    fixed field-specific 400. A string has control characters stripped, is
+    trimmed, capped at ``MAX_LABEL_FIELD_CHARS`` characters and returned (or
+    None when empty).
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PayloadError(f"{field} must be a string")
+    # Strip C0/C1 control characters and DEL, then trim surrounding whitespace.
+    text = "".join(ch for ch in value if ch >= " " and ch != "\x7f").strip()
+    if not text:
+        return None
+    if len(text) > MAX_LABEL_FIELD_CHARS:
+        text = text[:MAX_LABEL_FIELD_CHARS]
+    return text
+
+
+def _validate_payload(payload) -> tuple[str, int, str, str | None, str | None, str | None]:
     """Validate and normalize the request body.
 
-    Returns ``(kind, id, name)`` or raises :class:`PayloadError`.
+    Returns ``(kind, id, name, brand, material, color)`` or raises
+    :class:`PayloadError`. ``brand``, ``material`` and ``color`` are optional
+    and default to None when absent or empty.
     """
     if not isinstance(payload, dict):
         raise PayloadError("request body must be a JSON object")
@@ -200,7 +235,11 @@ def _validate_payload(payload) -> tuple[str, int, str]:
     if len(name) > MAX_NAME_CHARS:
         name = name[:MAX_NAME_CHARS]
 
-    return kind, ident, name
+    brand = _clean_optional_text(payload.get("brand"), "brand")
+    material = _clean_optional_text(payload.get("material"), "material")
+    color = _clean_optional_text(payload.get("color"), "color")
+
+    return kind, ident, name, brand, material, color
 
 
 # ---------------------------------------------------------------------------
@@ -285,15 +324,41 @@ def _number_ink_halfextent(
     return max(box[2] - box[0], box[3] - box[1]) // 2
 
 
-def layout_spool(qr_module_count: int, ident: int) -> dict:
-    """Compute the spool-label geometry from the QR module count and the id.
+def _text_bbox(font: ImageFont.ImageFont, text: str) -> tuple[int, int, int, int]:
+    """Return the ink bounding box ``(left, top, right, bottom)`` for ``text``.
+
+    Uses the font's own metrics so the layout helper needs no draw surface.
+    Fallback fonts (fake-bold default) expose the same method on modern Pillow.
+    """
+    return font.getbbox(text)
+
+
+def layout_spool(
+    qr_module_count: int,
+    ident: int,
+    brand: str = "",
+    material: str = "",
+    color: str = "",
+) -> dict:
+    """Compute the spool-label geometry.
+
+    The QR block (including its quiet zone) is pinned to the left with a quiet
+    zone of exactly ``QUIET_ZONE_MODULES`` module widths and never crosses the
+    bottom band; its placement is identical to the legacy spool layout and is
+    not affected by ``brand``/``material``/``color``.
 
     Returns a dict with the QR placement (``qr_scale``, ``qr_left``,
-    ``qr_top``, ``qr_pixels``), the circle (``center_x``, ``center_y``,
-    ``radius``) and the band top (``band_top``, ``band_height``). The QR block
-    (including its quiet zone) is pinned to the left with a quiet zone of
-    exactly ``QUIET_ZONE_MODULES`` module widths; the circle is centered in
-    the remaining width. Neither overlaps the other or the bottom band.
+    ``qr_top``, ``qr_pixels``, ``qr_bbox``, ``qr_center_y``), the right column
+    bounds (``right_x0``, ``right_x1``, ``right_cx``, ``right_width``), the
+    optional brand band (``brand_band``, or None), the id circle
+    (``center_x``, ``center_y``, ``radius_limit``), the optional material text
+    box (``material_box``, or None), the bottom band (``bottom_band``) and the
+    font sizes used. The circle is pinned to the QR's vertical centre, is
+    horizontally centered in the right column and has a fixed smaller radius
+    (``SPOOL_CIRCLE_RADIUS``); the brand band and the material text are grouped
+    around it at a fixed gap (``SPOOL_RIGHT_COLUMN_GAP``) and never overlap each
+    other, the circle, the QR block or the bottom band. The brand band and the
+    material text are omitted entirely when no brand/material is supplied.
     """
     band_top = IMAGE_HEIGHT - SPOOL_TEXT_BAND_HEIGHT
     region_height = band_top - SPOOL_BAND_GAP_TOP
@@ -309,26 +374,106 @@ def layout_spool(qr_module_count: int, ident: int) -> dict:
     # module column.
     qr_left = QUIET_ZONE_MODULES * scale
     qr_top = (region_height - qr_pixels) // 2
+    qr_bbox = (qr_left, qr_top, qr_left + qr_pixels, qr_top + qr_pixels)
+    qr_center_y = (qr_top + (qr_top + qr_pixels - 1)) // 2
 
-    center_x = (qr_left + qr_pixels + IMAGE_WIDTH - SPOOL_CIRCLE_RIGHT_MARGIN) // 2
-    center_y = region_height // 2
-    radius_limit = min(
-        center_x - (qr_left + qr_pixels + SPOOL_QR_CIRCLE_GAP),
-        (IMAGE_WIDTH - SPOOL_CIRCLE_RIGHT_MARGIN) - center_x,
-        center_y,
-        region_height - 1 - center_y,
-    )
+    # Right column: from right of the QR (plus the existing gap) to the right
+    # margin, above the bottom band.
+    right_x0 = qr_left + qr_pixels + SPOOL_QR_CIRCLE_GAP
+    right_x1 = IMAGE_WIDTH - SPOOL_CIRCLE_RIGHT_MARGIN
+    right_width = right_x1 - right_x0
+    right_cx = (right_x0 + right_x1) // 2
+
+    # Right column is grouped around the fixed-radius id circle: the brand band
+    # sits SPOOL_RIGHT_COLUMN_GAP above the circle and the material text sits
+    # SPOOL_RIGHT_COLUMN_GAP below it, both horizontally centered in the column.
+    circle_top = qr_center_y - SPOOL_CIRCLE_RADIUS
+    circle_bottom = qr_center_y + SPOOL_CIRCLE_RADIUS
+
+    # Brand band: full right-column width, height just enough for the text, its
+    # bottom fixed SPOOL_RIGHT_COLUMN_GAP above the circle top (top clamped >= 0).
+    brand_band = None
+    brand_text = ""
+    if isinstance(brand, str) and brand.strip():
+        brand_text = brand.strip()[:5]
+        if brand_text:
+            brand_font = _bold_font(SPOOL_BRAND_FONT_SIZE)
+            brand_text = _truncate_to_fit(brand_font, brand_text, right_width)
+            brand_h = (_text_bbox(brand_font, brand_text)[3] - _text_bbox(brand_font, brand_text)[1]) + 2 * SPOOL_BRAND_BAND_PAD
+            brand_bottom = circle_top - SPOOL_RIGHT_COLUMN_GAP
+            brand_top = max(0, brand_bottom - brand_h)
+            brand_band = (right_x0, brand_top, right_x1, brand_bottom)
+
+    # Material text: black bold, centered, truncated to the right column width,
+    # placed SPOOL_RIGHT_COLUMN_GAP below the circle and kept at least
+    # SPOOL_LAYOUT_GAP above the bottom band.
+    material_box = None
+    material_text = ""
+    if isinstance(material, str) and material.strip():
+        material_font = _bold_font(SPOOL_MATERIAL_FONT_SIZE)
+        material_text = _truncate_to_fit(material_font, material.strip(), right_width)
+        bbox = _text_bbox(material_font, material_text)
+        material_width = bbox[2] - bbox[0]
+        material_height = bbox[3] - bbox[1]
+        material_top = circle_bottom + SPOOL_RIGHT_COLUMN_GAP
+        material_box = (
+            right_cx - material_width // 2,
+            material_top,
+            right_cx - material_width // 2 + material_width,
+            material_top + material_height,
+        )
+
+    # Circle: fixed smaller radius, centre exactly at the QR's vertical centre.
+    center_x = right_cx
+    center_y = qr_center_y
+    radius_limit = SPOOL_CIRCLE_RADIUS
+
     return {
         "qr_scale": scale,
         "qr_left": qr_left,
         "qr_top": qr_top,
         "qr_pixels": qr_pixels,
+        "qr_bbox": qr_bbox,
+        "qr_center_y": qr_center_y,
+        "right_x0": right_x0,
+        "right_x1": right_x1,
+        "right_cx": right_cx,
+        "right_width": right_width,
+        "brand_band": brand_band,
+        "material_box": material_box,
         "center_x": center_x,
         "center_y": center_y,
-        "radius_limit": max(1, radius_limit),
+        "radius_limit": radius_limit,
         "band_top": band_top,
         "band_height": SPOOL_TEXT_BAND_HEIGHT,
+        "bottom_band": (0, band_top, IMAGE_WIDTH, band_top + SPOOL_TEXT_BAND_HEIGHT),
+        "brand_font_size": SPOOL_BRAND_FONT_SIZE,
+        "material_font_size": SPOOL_MATERIAL_FONT_SIZE,
+        "name_font_size": SPOOL_NAME_FONT_SIZE,
     }
+
+
+def _spool_number_font_size(draw: ImageDraw.ImageDraw, digits: str, radius: int) -> int:
+    """Return the largest font size whose ink fits the inner ring with padding.
+
+    Starts at ``SPOOL_NUMBER_FONT_SIZE`` and shrinks toward
+    ``SPOOL_NUMBER_MIN_FONT_SIZE`` until the digits' ink bounding box clears the
+    inner ``ring_center - stroke`` radius by ``SPOOL_CIRCLE_TEXT_PAD`` px. This
+    lets 3-digit ids render at the base size while 4+ digit ids (and the max
+    10-digit id) shrink so nothing overflows the ring.
+    """
+    pad = SPOOL_CIRCLE_TEXT_PAD
+    stroke = SPOOL_CIRCLE_STROKE_WIDTH
+    ring_outer = stroke // 2 + (1 if stroke % 2 else 0)
+    ring_center = radius - ring_outer
+    size = SPOOL_NUMBER_FONT_SIZE
+    while size >= SPOOL_NUMBER_MIN_FONT_SIZE:
+        candidate = _bold_font(size)
+        half = _number_ink_halfextent(draw, digits, candidate)
+        if half + pad <= ring_center - stroke:
+            return size
+        size -= 1
+    return SPOOL_NUMBER_MIN_FONT_SIZE
 
 
 def _draw_spool_number_circle(
@@ -336,9 +481,10 @@ def _draw_spool_number_circle(
 ) -> None:
     """Draw the id number inside a bold circle outline, sized to fit.
 
-    The circle radius is as large as the geometry allows; the font starts
-    large and shrinks until the ink bounding box fits inside the inner ring
-    with a fixed white padding. Never overflows the ring for any id width.
+    The circle has a fixed smaller radius (``SPOOL_CIRCLE_RADIUS``). The font
+    starts at ``SPOOL_NUMBER_FONT_SIZE`` and shrinks until the ink bounding box
+    fits inside the inner ring with the fixed white padding, so 3-digit ids use
+    the base size while wider ids shrink. Never overflows the ring for any id.
     """
     center_x = layout["center_x"]
     center_y = layout["center_y"]
@@ -348,26 +494,9 @@ def _draw_spool_number_circle(
     stroke = SPOOL_CIRCLE_STROKE_WIDTH
     # Half-thickness of the ring stroke; the stroke spans ring_center +- outer.
     ring_outer = stroke // 2 + (1 if stroke % 2 else 0)
-
-    # Ring center radius as large as the geometry allows. PIL centers the
-    # stroke on the ellipse path, so a width-``stroke`` ring spans radii
-    # ``R-stroke+1 .. R``: the ink must clear ``R-stroke`` by ``pad`` px:
-    #   half + pad <= ring_center - stroke  and  ring_center + ring_outer <= limit
     ring_center = radius_limit - ring_outer
-    font = None
-    half = 0
-    size = max(radius_limit, SPOOL_NUMBER_MIN_FONT_SIZE)
-    while size >= SPOOL_NUMBER_MIN_FONT_SIZE:
-        candidate = _bold_font(size)
-        half = _number_ink_halfextent(draw, digits, candidate)
-        if half + pad <= ring_center - stroke:
-            font = candidate
-            break
-        size -= 1
-    if font is None:
-        size = SPOOL_NUMBER_MIN_FONT_SIZE
-        font = _bold_font(size)
-        half = _number_ink_halfextent(draw, digits, font)
+    size = _spool_number_font_size(draw, digits, radius_limit)
+    font = _bold_font(size)
 
     box = [
         center_x - ring_center,
@@ -392,15 +521,23 @@ def _draw_spool_number_circle(
         draw.text((center_x, center_y), digits, font=font, fill=0, anchor="mm")
 
 
-def render_label_png(kind: str, ident: int, name: str) -> bytes:
+def render_label_png(
+    kind: str,
+    ident: int,
+    name: str,
+    brand: str | None = None,
+    material: str | None = None,
+    color: str | None = None,
+) -> bytes:
     """Render a 320x240 1-bit white-background PNG.
 
     The QR code encodes ``bambuddy-kiosk:{kind}:{id}`` and is drawn with an
     integral (integer) pixel-per-module scale and a >= 4 module quiet zone.
 
     Location labels keep the legacy centered layout. Spool labels pin the QR
-    to the left, draw the spool number in a bold circle to its right, and put
-    the name in a solid black band with bold white text at the bottom.
+    to the left, draw the brand band, the spool number in a bold circle and the
+    material text in a right column, and put the colour name (or, when none is
+    given, the name) in a solid black band with bold white text at the bottom.
     """
     data = f"bambuddy-kiosk:{kind}:{ident}"
 
@@ -408,7 +545,7 @@ def render_label_png(kind: str, ident: int, name: str) -> bytes:
     draw = ImageDraw.Draw(image)
 
     if kind == "spool":
-        _render_spool_label(draw, data, ident, name)
+        _render_spool_label(draw, data, ident, name, brand, material, color)
     else:
         _render_location_label(draw, data, name)
 
@@ -447,17 +584,56 @@ def _render_location_label(draw: ImageDraw.ImageDraw, data: str, name: str) -> N
         )
 
 
-def _render_spool_label(draw: ImageDraw.ImageDraw, data: str, ident: int, name: str) -> None:
-    """Spool layout: left QR, big id in a circle, black band with bold name."""
+def _render_spool_label(
+    draw: ImageDraw.ImageDraw,
+    data: str,
+    ident: int,
+    name: str,
+    brand: str | None,
+    material: str | None,
+    color: str | None,
+) -> None:
+    """Spool layout: left pinned QR, brand band + circled number + material text.
+
+    The brand band, the circle and the material text live in the right column
+    and never overlap each other, the QR block or the bottom band. The bottom
+    band carries the colour name (``color``) when present and otherwise falls
+    back to ``name`` (the legacy behaviour).
+    """
     matrix = _qr_matrix(data)
     module_count = len(matrix)
 
-    layout = layout_spool(module_count, ident)
+    layout = layout_spool(module_count, ident, brand, material, color)
     _blit_qr_modules(
         draw, matrix, layout["qr_left"], layout["qr_top"], layout["qr_scale"]
     )
 
+    brand_band = layout["brand_band"]
+    if brand_band is not None:
+        draw.rectangle([brand_band[0], brand_band[1], brand_band[2] - 1, brand_band[3] - 1], fill=0)
+        font = _bold_font(layout["brand_font_size"])
+        text = _truncate_to_fit(font, (brand or "").strip()[:5], layout["right_width"])
+        draw.text(
+            ((brand_band[0] + brand_band[2]) // 2, (brand_band[1] + brand_band[3]) // 2),
+            text,
+            font=font,
+            fill=1,  # white on the black brand band
+            anchor="mm",
+        )
+
     _draw_spool_number_circle(draw, ident, layout)
+
+    material_box = layout["material_box"]
+    if material_box is not None:
+        font = _bold_font(layout["material_font_size"])
+        text = _truncate_to_fit(font, (material or "").strip(), layout["right_width"])
+        draw.text(
+            (layout["right_cx"], (material_box[1] + material_box[3]) // 2),
+            text,
+            font=font,
+            fill=0,  # black on white
+            anchor="mm",
+        )
 
     band_top = layout["band_top"]
     draw.rectangle(
@@ -465,13 +641,14 @@ def _render_spool_label(draw: ImageDraw.ImageDraw, data: str, ident: int, name: 
         fill=0,  # solid black band
     )
 
-    if name:
+    band_text = (color or "").strip() or name
+    if band_text:
         font = _bold_font(SPOOL_NAME_FONT_SIZE)
         max_text_width = IMAGE_WIDTH - 2 * SPOOL_BAND_TEXT_INSET
-        fitted_name = _truncate_to_fit(font, name, max_text_width)
+        fitted = _truncate_to_fit(font, band_text, max_text_width)
         draw.text(
             (IMAGE_WIDTH // 2, band_top + SPOOL_TEXT_BAND_HEIGHT // 2),
-            fitted_name,
+            fitted,
             font=font,
             fill=1,  # white on the black band
             anchor="mm",
@@ -677,12 +854,12 @@ def print_label() -> tuple["flask.Response", int]:
         return jsonify({"status": "error", "error": ERR_BAD_JSON}), 400
 
     try:
-        kind, ident, name = _validate_payload(payload)
+        kind, ident, name, brand, material, color = _validate_payload(payload)
     except PayloadError as exc:
         return jsonify({"status": "error", "error": str(exc)}), 400
 
     try:
-        png_bytes = render_label_png(kind, ident, name)
+        png_bytes = render_label_png(kind, ident, name, brand, material, color)
     except Exception:  # noqa: BLE001 - any render failure is a server error
         return jsonify({"status": "error", "error": ERR_RENDER}), 500
 

@@ -81,9 +81,9 @@ def _seed_printers():
 
 def _seed_spools():
     return [
-        {"id": 1, "name": "PLA Basic - Black", "material": "PLA", "color": "Black", "weight": 1000, "location": None, "printer": None, "amsId": None, "slot": None},
-        {"id": 2, "name": "PETG - White", "material": "PETG", "color": "White", "weight": 1000, "location": None, "printer": None, "amsId": None, "slot": None},
-        {"id": 3, "name": "PLA Matte - Azure", "material": "PLA", "color": "Azure", "weight": 850, "location": 1, "printer": None, "amsId": None, "slot": None},
+        {"id": 1, "name": "PLA Basic - Black", "brand": "Bambu Lab", "material": "PLA", "color": "Black", "colorName": "Black", "weight": 1000, "location": None, "printer": None, "amsId": None, "slot": None},
+        {"id": 2, "name": "PETG - White", "brand": "Bambu Lab", "material": "PETG", "color": "White", "colorName": "White", "weight": 1000, "location": None, "printer": None, "amsId": None, "slot": None},
+        {"id": 3, "name": "PLA Matte - Azure", "brand": "Bambu Lab", "material": "PLA", "color": "Azure", "colorName": "Azure", "weight": 850, "location": 1, "printer": None, "amsId": None, "slot": None},
     ]
 
 
@@ -92,6 +92,27 @@ def _seed_locations():
         {"id": 1, "name": "Shelf-A1", "code": "SHELF-A1"},
         {"id": 2, "name": "Drawer-B2", "code": "DRAWER-B2"},
     ]
+
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _color_word(value):
+    """Return ``value`` as a non-hex colour word, or None for a hex colour.
+
+    The kiosk wizard always sends a hex CSS colour (``#RRGGBB``), so the demo
+    has no colour name for a hex value. A non-hex word (e.g. ``"Red"``) is
+    returned as-is so the label agent can print it as the colour name.
+    """
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s:
+        return None
+    v = s[1:] if s.startswith("#") else s
+    if len(v) in (6, 8) and all(c in _HEX_DIGITS for c in v):
+        return None
+    return s
 
 
 class Live:
@@ -111,11 +132,19 @@ class Live:
         }
 
     def create_spool(self, data):
+        # The wizard ``name`` maps to a brand only when it matches an existing
+        # spool's name (the seed inventory); otherwise the spool has no brand.
+        brand = next(
+            (s.get("brand") for s in self._spools if s.get("name") == data["name"]),
+            None,
+        )
         spool = {
             "id": self._next_id,
             "name": data["name"],
+            "brand": brand,
             "material": data["material"],
             "color": data["color"],
+            "colorName": _color_word(data["color"]),
             "weight": data["weight"],
             "location": None,
             "printer": None,

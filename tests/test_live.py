@@ -294,6 +294,40 @@ class StateMappingTests(unittest.TestCase):
         self.assertEqual(len(state["locations"]), 2)
         self.assertEqual(state["locations"][0], {"id": 5, "name": "Bin A"})
 
+    def test_state_maps_spool_brand_and_color_name(self):
+        # The adapter must surface the upstream ``brand`` and ``color_name`` as a
+        # separate ``brand`` and ``colorName`` so the facade/label agent can print
+        # them independently of the computed ``name`` and the hex ``color``.
+        transport = RecordingTransport(*self._responses_for_state(printer_ids=[1]))
+        live = make_live(transport, printer_ids="1")
+        spool = live.state()["spools"][0]
+        self.assertEqual(spool["brand"], "Sunlu")
+        self.assertEqual(spool["colorName"], "Black")
+        self.assertEqual(spool["material"], "PLA")
+        self.assertEqual(spool["color"], "#1F1F1FFF")
+        self.assertEqual(spool["name"], "Sunlu PLA Black")
+
+    def test_state_spool_missing_brand_and_color_name_are_none(self):
+        # A spool with no upstream brand or colour word still emits ``brand`` and
+        # ``colorName`` keys, both None, and keeps the existing fields intact.
+        spools = [
+            {
+                "id": 12,
+                "material": "PETG",
+                "rgba": "00FF00FF",
+                "storage_location": "Bin B",
+            },
+        ]
+        transport = RecordingTransport(*self._responses_for_state(printer_ids=[1], spools=spools))
+        live = make_live(transport, printer_ids="1")
+        spool = live.state()["spools"][0]
+        self.assertEqual(spool["brand"], None)
+        self.assertEqual(spool["colorName"], None)
+        self.assertEqual(spool["material"], "PETG")
+        self.assertEqual(spool["color"], "#00FF00FF")
+        self.assertEqual(spool["id"], 12)
+        self.assertEqual(spool["location"], "Bin B")
+
     def test_state_with_zero_ams_and_slots(self):
         status = {
             **status_fixture(pid=1, state="IDLE"),

@@ -507,6 +507,66 @@ class LabelTest(FacadeTestCase):
             self.assertEqual(kwargs["json"]["name"], "Spool Ten")
             self.assertIs(kwargs["allow_redirects"], False)
 
+    def _set_spools(self, spools):
+        app_mod._LIVE_INSTANCE.spools = spools
+
+    def test_label_spool_forwards_brand_material_color(self):
+        # A spool carrying brand, material and colorName forwards all three to the
+        # label agent; the colour sent is the colorName, not the raw hex.
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            self._set_spools([{
+                "id": 10, "name": "Spool Ten", "brand": "Bambu Lab",
+                "material": "PLA", "color": "#FFFFFF", "colorName": "Jade White",
+            }])
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(post.call_args[1]["json"], {
+                "kind": "spool", "id": 10, "name": "Spool Ten",
+                "brand": "Bambu Lab", "material": "PLA", "color": "Jade White",
+            })
+
+    def test_label_spool_color_falls_back_to_nonhex_word(self):
+        # Without a colorName, a non-hex colour word is forwarded as the colour.
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            self._set_spools([{
+                "id": 10, "name": "Spool Ten", "brand": None,
+                "material": "PLA", "color": "Red", "colorName": None,
+            }])
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(post.call_args[1]["json"], {
+                "kind": "spool", "id": 10, "name": "Spool Ten",
+                "material": "PLA", "color": "Red",
+            })
+
+    def test_label_spool_omits_hex_only_color_and_empty_fields(self):
+        # A hex colour with no colorName is not forwarded, and absent/blank
+        # brand/material are simply omitted from the payload.
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            self._set_spools([{
+                "id": 10, "name": "Spool Ten", "brand": None,
+                "material": "", "color": "#1F1F1FFF", "colorName": None,
+            }])
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(post.call_args[1]["json"], {
+                "kind": "spool", "id": 10, "name": "Spool Ten",
+            })
+
+    def test_label_location_sends_only_legacy_fields(self):
+        # Location requests must be byte-identical to the legacy payload: only
+        # kind, id and name, with none of the spool-only fields.
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(200)
+            resp = self._post_json("/api/labels", {"kind": "location", "id": 5})
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(post.call_args[1]["json"], {
+                "kind": "location", "id": 5, "name": "Shelf-Five",
+            })
+
     def test_label_location_resolves_name(self):
         with mock.patch("app.requests.post") as post:
             post.return_value = StubResponse(200)

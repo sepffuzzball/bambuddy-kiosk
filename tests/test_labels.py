@@ -18,6 +18,16 @@ from unittest import mock
 import label_agent as agent
 
 
+# Locked spool QR geometry, recorded from the legacy spool layout before the
+# right-column rework. The module scale and the QR bounding box (x0, y0, x1, y1)
+# must never change, regardless of what fields are printed around the QR.
+LOCKED_SPOOL_QR = {
+    1: {"scale": 5, "bbox": (20, 13, 185, 178)},
+    123: {"scale": 5, "bbox": (20, 13, 185, 178)},
+    4567: {"scale": 5, "bbox": (20, 13, 185, 178)},
+}
+
+
 class _FakeCompletedProcess:
     """Stand-in for subprocess.CompletedProcess."""
 
@@ -181,6 +191,46 @@ class LabelAgentPayloadTests(unittest.TestCase):
         big_name = "A" * 9000
         response = self._post({"kind": "spool", "id": 1, "name": big_name})
         self.assertEqual(response.status_code, 413)
+
+    def test_optional_fields_accepted_and_cleaned(self):
+        # Optional brand/material/color are accepted, trimmed and passed through.
+        result = agent._validate_payload({
+            "kind": "spool", "id": 1, "name": "N",
+            "brand": "  Bambu Lab  ", "material": "PLA", "color": "Jade White",
+        })
+        self.assertEqual(result, ("spool", 1, "N", "Bambu Lab", "PLA", "Jade White"))
+
+    def test_optional_fields_absent_default_none(self):
+        result = agent._validate_payload({"kind": "spool", "id": 1, "name": "N"})
+        self.assertEqual(result, ("spool", 1, "N", None, None, None))
+
+    def test_optional_fields_null_and_empty_default_none(self):
+        result = agent._validate_payload({
+            "kind": "spool", "id": 1, "name": "N",
+            "brand": None, "material": "", "color": "   ",
+        })
+        self.assertEqual(result, ("spool", 1, "N", None, None, None))
+
+    def test_optional_non_string_rejected(self):
+        # A present non-string brand/material/color rejects with the field name.
+        for field, value in [("brand", 7), ("material", ["x"]), ("color", 3.5)]:
+            with self.assertRaises(agent.PayloadError) as ctx:
+                agent._validate_payload({"kind": "spool", "id": 1, "name": "N", field: value})
+            self.assertIn(field, str(ctx.exception))
+
+    def test_optional_fields_control_chars_stripped_and_length_capped(self):
+        result = agent._validate_payload({
+            "kind": "spool", "id": 1, "name": "N",
+            "brand": "A" * 80, "material": "PL\x00A", "color": "R\x01ed",
+        })
+        self.assertEqual(result[3], "A" * agent.MAX_LABEL_FIELD_CHARS)
+        self.assertEqual(result[4], "PLA")
+        self.assertEqual(result[5], "Red")
+
+    def test_optional_non_string_field_returns_400(self):
+        response = self._post({"kind": "spool", "id": 1, "name": "N", "brand": 7})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("brand", response.get_json()["error"])
 
 
 class LabelAgentPrintTests(unittest.TestCase):
@@ -500,14 +550,14 @@ class _LabelImage:
 
 
 class SpoolLabelLayoutTests(unittest.TestCase):
-    """Geometry of the spool layout: left QR, circled number, black band."""
+    """Geometry of the spool layout: left QR, right column, black band."""
 
-    def _render(self, ident: int, name: str = "Bambu PLA Basic Black") -> _LabelImage:
-        return _LabelImage(agent.render_label_png("spool", ident, name))
+    def _render(self, ident: int, name: str = "Bambu PLA Basic Black", brand=None, material=None, color=None) -> _LabelImage:
+        return _LabelImage(agent.render_label_png("spool", ident, name, brand, material, color))
 
-    def _layout(self, ident: int) -> dict:
+    def _layout(self, ident: int, brand: str = "", material: str = "", color: str = "") -> dict:
         matrix = agent._qr_matrix(f"bambuddy-kiosk:spool:{ident}")
-        return agent.layout_spool(len(matrix), ident)
+        return agent.layout_spool(len(matrix), ident, brand, material, color)
 
     def test_qr_left_with_exactly_four_module_quiet_zone(self):
         # The leftmost QR module column must sit exactly QUIET_ZONE_MODULES
@@ -620,12 +670,16 @@ class SpoolLabelLayoutTests(unittest.TestCase):
         self.assertEqual(layout["qr_left"], agent.QUIET_ZONE_MODULES * layout["qr_scale"])
         self.assertEqual(layout["band_top"], 196)
         self.assertEqual(layout["band_height"], agent.SPOOL_TEXT_BAND_HEIGHT)
-        # Circle centered in the width right of the QR block.
-        qr_right = layout["qr_left"] + layout["qr_pixels"]
+        # No brand/material passed: the brand band and material box are omitted.
+        self.assertIsNone(layout["brand_band"])
+        self.assertIsNone(layout["material_box"])
+        # Circle centered in the right column, not the legacy full-width center.
         self.assertEqual(
             layout["center_x"],
-            (qr_right + agent.IMAGE_WIDTH - agent.SPOOL_CIRCLE_RIGHT_MARGIN) // 2,
+            (layout["right_x0"] + layout["right_x1"]) // 2,
         )
+        # Circle centre sits at the QR's vertical centre.
+        self.assertEqual(layout["center_y"], layout["qr_center_y"])
         self.assertGreaterEqual(layout["radius_limit"], 8)
         # Circle never crosses the band or the right edge.
         self.assertLessEqual(
@@ -655,6 +709,259 @@ class SpoolLabelLayoutTests(unittest.TestCase):
         for y in range(layout["band_top"], agent.IMAGE_HEIGHT):
             for x in list(range(0, 2)) + list(range(agent.IMAGE_WIDTH - 2, agent.IMAGE_WIDTH)):
                 self.assertTrue(img.dark(x, y), f"band margin pixel ({x},{y}) must stay black")
+
+    # ------------------------------------------------------------------ #
+    # New right-column layout: locked QR, brand band, circle, material.  #
+    # ------------------------------------------------------------------ #
+
+    def _rect_overlap(self, a, b) -> bool:
+        """Whether two exclusive (x0,y0,x1,y1) rectangles intersect."""
+        return not (a[2] <= b[0] or b[2] <= a[0] or a[3] <= b[1] or b[3] <= a[1])
+
+    def _crop_region(self, data: bytes, rect):
+        from PIL import Image  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        img = Image.open(io.BytesIO(data))
+        x0, y0, x1, y1 = rect
+        return img.crop((x0, y0, x1, y1))
+
+    def test_qr_scale_and_bbox_locked(self):
+        # The QR module scale and bounding box are recorded constants and must
+        # never change even though the surrounding layout is reworked.
+        for ident, expected in LOCKED_SPOOL_QR.items():
+            layout = self._layout(ident)
+            self.assertEqual(layout["qr_scale"], expected["scale"], f"id {ident}")
+            self.assertEqual(layout["qr_bbox"], expected["bbox"], f"id {ident}")
+            # The QR region is identical across ids (same content length).
+            self.assertEqual(layout["qr_top"], 13, f"id {ident}")
+            self.assertEqual(layout["qr_left"], agent.QUIET_ZONE_MODULES * layout["qr_scale"], f"id {ident}")
+
+    def test_qr_is_rendered_at_locked_position(self):
+        # The rendered QR must occupy exactly the recorded bounding box: the
+        # pixels just outside it (left/top) stay white, and the region that the
+        # locked bbox spans carries the finder-pattern ink. The quiet-zone checks
+        # are scoped to the QR's own columns/rows so the brand band (which sits to
+        # the right and above) does not affect them.
+        for ident, expected in LOCKED_SPOOL_QR.items():
+            layout = self._layout(ident)
+            img = self._render(ident, "Bambu PLA Basic Black", "Bambu Lab", "PLA", "Black")
+            x0, y0, x1, y1 = expected["bbox"]
+            # Left quiet zone: columns before the QR are white for its full height.
+            for x in range(x0):
+                self.assertEqual(img.dark_count_in_col(x, y0, y1), 0, f"id {ident} left quiet col {x}")
+            # Top quiet zone: rows before the QR are white across its columns.
+            for y in range(y0):
+                self.assertEqual(img.dark_count_in_row(y, x0, x1), 0, f"id {ident} top quiet row {y}")
+            # The finder pattern (top-left of the matrix, past the matrix's own
+            # border) is inked at exactly the locked position.
+            finder_col = x0 + agent.QUIET_ZONE_MODULES * layout["qr_scale"]
+            self.assertGreater(
+                img.dark_count_in_col(finder_col, y0, y1),
+                0,
+                f"id {ident} finder-pattern ink at column {finder_col}",
+            )
+
+    def test_brand_band_is_truncated_to_five_chars(self):
+        # Brand is reduced to its first five characters before drawing.
+        with_brand_8 = self._crop_region(
+            agent.render_label_png("spool", 1, "N", "ABCDEFGH", "PLA", "Black"),
+            self._layout(1, "ABCDEFGH", "PLA", "Black")["brand_band"],
+        )
+        with_brand_5 = self._crop_region(
+            agent.render_label_png("spool", 1, "N", "ABCDE", "PLA", "Black"),
+            self._layout(1, "ABCDE", "PLA", "Black")["brand_band"],
+        )
+        self.assertEqual(with_brand_8.tobytes(), with_brand_5.tobytes())
+        # A shorter brand renders differently, proving the first five are used.
+        with_brand_3 = self._crop_region(
+            agent.render_label_png("spool", 1, "N", "ABC", "PLA", "Black"),
+            self._layout(1, "ABC", "PLA", "Black")["brand_band"],
+        )
+        self.assertNotEqual(with_brand_8.tobytes(), with_brand_3.tobytes())
+
+    def test_brand_band_black_across_right_column_with_white_text(self):
+        layout = self._layout(1, "Bambu Lab", "PLA", "Black")
+        band = layout["brand_band"]
+        self.assertIsNotNone(band)
+        x0, y0, x1, y1 = band
+        # The band spans the full right-column width.
+        self.assertEqual(x0, layout["right_x0"])
+        self.assertEqual(x1, layout["right_x1"])
+        img = self._render(1, "N", "Bambu Lab", "PLA", "Black")
+        # The top padding row is solid black across the full right column.
+        self.assertEqual(
+            img.dark_count_in_row(y0, x0, x1),
+            x1 - x0,
+            "brand band top row must be solid black across the right column",
+        )
+        # White text pixels exist inside the band (the brand text).
+        white = any(
+            not img.dark(x, y)
+            for y in range(y0, y1)
+            for x in range(x0, x1)
+        )
+        self.assertTrue(white, "brand band must contain white text pixels")
+
+    def test_circle_center_y_equals_qr_center_y(self):
+        for ident in (1, 123, 4567):
+            layout = self._layout(ident, "Bambu Lab", "PLA", "Black")
+            self.assertLessEqual(abs(layout["center_y"] - layout["qr_center_y"]), 1, f"id {ident}")
+            self.assertEqual(layout["center_x"], (layout["right_x0"] + layout["right_x1"]) // 2, f"id {ident}")
+
+    def test_no_overlap_among_qr_brand_circle_material_band(self):
+        for ident in (1, 123, 4567):
+            layout = self._layout(ident, "Bambu Lab", "PETG", "Black")
+            circle = (
+                layout["center_x"] - layout["radius_limit"],
+                layout["center_y"] - layout["radius_limit"],
+                layout["center_x"] + layout["radius_limit"],
+                layout["center_y"] + layout["radius_limit"],
+            )
+            rects = {
+                "qr": layout["qr_bbox"],
+                "brand": layout["brand_band"],
+                "circle": circle,
+                "material": layout["material_box"],
+                "band": layout["bottom_band"],
+            }
+            names = list(rects)
+            for i in range(len(names)):
+                for j in range(i + 1, len(names)):
+                    a, b = rects[names[i]], rects[names[j]]
+                    self.assertIsNotNone(a, names[i])
+                    self.assertIsNotNone(b, names[j])
+                    self.assertFalse(
+                        self._rect_overlap(a, b),
+                        f"id {ident}: {names[i]} {a} overlaps {names[j]} {b}",
+                    )
+            # Everything stays inside the label canvas.
+            for name, r in rects.items():
+                self.assertGreaterEqual(r[0], 0, f"id {ident} {name}")
+                self.assertGreaterEqual(r[1], 0, f"id {ident} {name}")
+                self.assertLessEqual(r[2], agent.IMAGE_WIDTH, f"id {ident} {name}")
+                self.assertLessEqual(r[3], agent.IMAGE_HEIGHT, f"id {ident} {name}")
+
+    def test_circle_radius_is_fixed_and_smaller_than_legacy(self):
+        # The circle radius is pinned to a value smaller than the legacy 57 px
+        # (the legacy circle was as large as the geometry allowed).
+        for ident in (1, 123, 4567):
+            layout = self._layout(ident, "Bambu Lab", "PLA", "Black")
+            self.assertEqual(layout["radius_limit"], agent.SPOOL_CIRCLE_RADIUS)
+            self.assertLess(layout["radius_limit"], 57, f"id {ident}")
+            self.assertEqual(layout["center_x"], layout["right_cx"], f"id {ident}")
+            self.assertLessEqual(
+                abs(layout["center_y"] - layout["qr_center_y"]), 1, f"id {ident}"
+            )
+
+    def test_right_column_is_grouped_around_the_circle(self):
+        # The brand band and material text are grouped around the fixed circle,
+        # not pinned to the top/right edges: band bottom sits exactly the column
+        # gap above the circle top and the material text exactly the gap below
+        # the circle bottom, ending at least 3 px above the bottom band.
+        for ident in (1, 123, 4567):
+            layout = self._layout(ident, "Bambu Lab", "PLA", "Black")
+            circle_top = layout["center_y"] - layout["radius_limit"]
+            circle_bottom = layout["center_y"] + layout["radius_limit"]
+            self.assertIsNotNone(layout["brand_band"], f"id {ident}")
+            self.assertEqual(
+                layout["brand_band"][3],
+                circle_top - agent.SPOOL_RIGHT_COLUMN_GAP,
+                f"id {ident} brand band bottom",
+            )
+            self.assertGreaterEqual(layout["brand_band"][1], 0, f"id {ident} brand band top")
+            self.assertIsNotNone(layout["material_box"], f"id {ident}")
+            self.assertEqual(
+                layout["material_box"][1],
+                circle_bottom + agent.SPOOL_RIGHT_COLUMN_GAP,
+                f"id {ident} material top",
+            )
+            self.assertLessEqual(
+                layout["material_box"][3],
+                layout["band_top"] - agent.SPOOL_LAYOUT_GAP,
+                f"id {ident} material must end above the band",
+            )
+
+    def test_spool_number_font_shrinks_only_for_four_plus_digits(self):
+        from PIL import Image, ImageDraw  # noqa: PLC0415
+
+        draw = ImageDraw.Draw(Image.new("1", (320, 240), 1))
+        radius = agent.SPOOL_CIRCLE_RADIUS
+        three = agent._spool_number_font_size(draw, "123", radius)
+        four = agent._spool_number_font_size(draw, "4567", radius)
+        # A 3-digit id keeps the base size (no shrink); 4+ digits shrink below it.
+        self.assertEqual(three, agent.SPOOL_NUMBER_FONT_SIZE)
+        self.assertLess(four, three)
+        # The widest allowed id must still fit the ring (never overflow).
+        max_id = agent._spool_number_font_size(draw, "2147483647", radius)
+        self.assertGreaterEqual(max_id, agent.SPOOL_NUMBER_MIN_FONT_SIZE)
+
+    def test_brand_and_material_omitted_cleanly_when_missing(self):
+        layout = self._layout(1)
+        self.assertIsNone(layout["brand_band"])
+        self.assertIsNone(layout["material_box"])
+        # No brand band or material text ink in the right column above the band.
+        img = self._render(1, "N")
+        for y in range(0, 160):
+            if layout["band_top"] <= y:
+                continue
+            # Above the band, only the QR (x < 193) and the circle ink remain.
+            right_ink = img.dark_count_in_row(10, 193, 320)
+            self.assertEqual(right_ink, 0, "no brand band ink when no brand")
+            self.assertEqual(
+                img.dark_count_in_row(165, 193, 320),
+                0,
+                "no material text ink when no material",
+            )
+        # With a brand but no material, the band exists but the material box does not.
+        layout_b = self._layout(1, "Bambu Lab")
+        self.assertIsNotNone(layout_b["brand_band"])
+        self.assertIsNone(layout_b["material_box"])
+        # With a material but no brand, the band is omitted but the material exists.
+        layout_m = self._layout(1, "", "PLA")
+        self.assertIsNone(layout_m["brand_band"])
+        self.assertIsNotNone(layout_m["material_box"])
+
+    def test_bottom_band_shows_color_not_name(self):
+        # Two colours produce different band pixels but an identical QR region.
+        a = agent.render_label_png("spool", 1, "Some Spool Name", "Bambu Lab", "PLA", "Red")
+        b = agent.render_label_png("spool", 1, "Some Spool Name", "Bambu Lab", "PLA", "Blue")
+        layout = self._layout(1, "Bambu Lab", "PLA", "Red")
+        qr = layout["qr_bbox"]
+        band = layout["bottom_band"]
+        qr_a = self._crop_region(a, qr).tobytes()
+        qr_b = self._crop_region(b, qr).tobytes()
+        self.assertEqual(qr_a, qr_b, "QR region must be identical across colours")
+        band_a = self._crop_region(a, band).tobytes()
+        band_b = self._crop_region(b, band).tobytes()
+        self.assertNotEqual(band_a, band_b, "different colours must change the band pixels")
+        # The band uses the supplied colour, not the fallback name.
+        fallback = agent.render_label_png("spool", 1, "Some Spool Name", "Bambu Lab", "PLA", None)
+        name_only = agent.render_label_png("spool", 1, "Red", "Bambu Lab", "PLA", None)
+        band_fallback = self._crop_region(fallback, band).tobytes()
+        band_name_red = self._crop_region(name_only, band).tobytes()
+        # The colour "Red" band must not equal the fallback name band (name is
+        # "Some Spool Name"), and it must be identical to drawing the name "Red".
+        band_red = self._crop_region(a, band).tobytes()
+        self.assertNotEqual(band_red, band_fallback)
+        self.assertEqual(band_red, band_name_red)
+
+
+class LocationLabelHashTests(unittest.TestCase):
+    """Location labels must stay byte-identical to the legacy layout."""
+
+    # Recorded hashes from the legacy location renderer.
+    LOCATION_HASHES = {
+        (9, "Shelf 9"): "d52af2a4331631d83ed3d587dd4fa542167b02684305719228395bb7920e5fa3",
+        (12, "Bin 3"): "3ee06280a4104abcaf60481166712b576743c784613cce810a657fec8e5d8de3",
+    }
+
+    def test_location_labels_byte_identical(self):
+        import hashlib  # noqa: PLC0415
+
+        for (ident, name), expected in self.LOCATION_HASHES.items():
+            data = agent.render_label_png("location", ident, name)
+            self.assertEqual(hashlib.sha256(data).hexdigest(), expected, f"location {ident} {name!r}")
 
 
 if __name__ == "__main__":
