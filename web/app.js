@@ -2,7 +2,8 @@
 // All dynamic text goes through textContent / attributes; no innerHTML.
 
 import { attachScanner, routeScan, isEditable } from './scan.js';
-import { attachGlobalDragPan } from './pan.js';
+import { attachGlobalDragPan, DEFAULTS as PAN_DEFAULTS } from './pan.js';
+import { SORT_KEYS, loadSort, saveSort, nextSort, sortSpools, spoolNumber } from './invsort.js';
 import {
   planUnits, targetableSlots, unitMatches, unitIdFor, displayPosition, cellChoices, choicesFor, slotLabel as unitSlotLabel,
 } from './rack.js';
@@ -640,7 +641,50 @@ function bypassChoice(choices, { isOn, onPick, confirmKey = null, printer = null
 const invList = $('#inv-list');
 const locList = $('#loc-list');
 const invSearch = $('#inv-search');
+const invSortEl = $('#inv-sort');
 invSearch.addEventListener('input', () => renderInventory());
+
+// Inventory sort: Name / Location / Spool #. Tap picks a column ascending,
+// tapping the active one flips it. Persisted across reloads.
+let invSort = loadSort();
+const SORT_LABELS = { name: 'Name', location: 'Location', id: 'Spool #' };
+
+function renderSortControl() {
+  for (const btn of invSortEl.querySelectorAll('.sort-btn')) {
+    const key = btn.dataset.sort;
+    const active = key === invSort.key;
+    const dirWord = invSort.dir === 'asc' ? 'ascending' : 'descending';
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.dataset.dir = active ? invSort.dir : '';
+    $('.sort-arrow', btn).textContent = active ? (invSort.dir === 'asc' ? '↑' : '↓') : '';
+    $('.sort-state', btn).textContent = active ? `, sorted ${dirWord}` : '';
+  }
+}
+
+(function buildSortControl() {
+  // A press that travels like a drag is not a tap: never let it toggle the sort.
+  let down = null;
+  rebuild(invSortEl, SORT_KEYS.map((key) => h('button', {
+    type: 'button', class: 'sort-btn', 'data-sort': key, 'aria-pressed': 'false',
+    onpointerdown: (e) => { down = { x: e.clientX, y: e.clientY, moved: false }; },
+    onpointermove: (e) => {
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) >= PAN_DEFAULTS.threshold) down.moved = true;
+    },
+    onclick: (e) => {
+      const dragged = down?.moved;
+      down = null;
+      if (dragged) { e.preventDefault(); return; }
+      invSort = nextSort(invSort, key);
+      saveSort(invSort);
+      renderSortControl();
+      renderInventory();
+    },
+  },
+  h('span', { class: 'sort-name', text: SORT_LABELS[key] }),
+  h('span', { class: 'sort-arrow', 'aria-hidden': 'true' }),
+  h('span', { class: 'sr-only sort-state' }))));
+  renderSortControl();
+})();
 
 // labwc on the Pi can deliver the touchscreen as an emulated mouse; let a mouse
 // drag pan whatever scroll container is under the finger (lists, sheets,
@@ -663,7 +707,7 @@ function rebuildIfChanged(container, signature, build) {
 function matches(spool, query) {
   if (!query) return true;
   const pl = placement(spool);
-  const hay = [spool.name, spool.material, spool.color, pl ? placementText(pl) : ''].map((v) => str(v).toLowerCase()).join(' ');
+  const hay = [spool.name, spool.material, spool.color, pl ? placementText(pl) : '', spoolNumber(spool.id)].map((v) => str(v).toLowerCase()).join(' ');
   return query.toLowerCase().split(/\s+/).filter(Boolean).every((t) => hay.includes(t));
 }
 
@@ -671,9 +715,17 @@ function sortedSpools() {
   return [...(state.data?.spools || [])].sort((a, b) => spoolTitle(a).localeCompare(spoolTitle(b), undefined, { numeric: true }));
 }
 
-function spoolRowContent(spool) {
+function inventorySorted() {
+  return sortSpools(state.data?.spools || [], invSort, {
+    title: spoolTitle,
+    place: (spool) => { const pl = placement(spool); return pl ? placementText(pl) : null; },
+  });
+}
+
+function spoolRowContent(spool, { number = false } = {}) {
   const pl = placement(spool);
   return [
+    number ? h('span', { class: 'row-num', text: spoolNumber(spool.id) }) : null,
     swatch(spool.color),
     h('span', { class: 'row-text' },
       h('span', { class: 'row-title', text: spoolTitle(spool) }),
@@ -692,7 +744,7 @@ function renderInventory() {
     return;
   }
   const query = invSearch.value.trim();
-  const all = sortedSpools();
+  const all = inventorySorted();
   const list = all.filter((s) => matches(s, query));
   countEl.textContent = query ? `${list.length} of ${all.length}` : String(all.length);
   if (!all.length) {
@@ -707,9 +759,9 @@ function renderInventory() {
     const pl = placement(spool);
     return [String(spool.id), spoolTitle(spool), str(spool.color), str(spool.material), placementText(pl), pl?.type || ''];
   });
-  rebuildIfChanged(invList, ['rows', signature], () => list.map((spool) => h('li', { class: 'row' },
+  rebuildIfChanged(invList, ['rows', invSort.key, invSort.dir, signature], () => list.map((spool) => h('li', { class: 'row' },
     h('button', { type: 'button', class: 'row-main', 'data-key': `inv::${spool.id}`, onclick: () => openSpoolSheet(spool.id) },
-      spoolRowContent(spool)),
+      spoolRowContent(spool, { number: true })),
     labelButton('spool', spool.id, spoolTitle(spool)))));
 }
 

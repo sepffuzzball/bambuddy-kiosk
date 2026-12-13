@@ -47,9 +47,22 @@ VALID_KINDS = ("spool", "location")
 IMAGE_WIDTH = 320
 IMAGE_HEIGHT = 240
 QUIET_ZONE_MODULES = 4            # quiet zone >= 4 modules (enforced via border)
-TEXT_BAND_HEIGHT = 36             # reserved height at the bottom for the name
+TEXT_BAND_HEIGHT = 36             # reserved height at the bottom for the name (location labels)
+SPOOL_TEXT_BAND_HEIGHT = 44       # taller band for the bold spool name
 QR_REGION_TOP_MARGIN = 0
-TEXT_FONT_SIZE = 22
+TEXT_FONT_SIZE = 22               # location label name size (unchanged legacy layout)
+SPOOL_NAME_FONT_SIZE = 28         # bold spool band name size
+
+# Spool layout: QR pinned to the left with a quiet zone of exactly
+# QUIET_ZONE_MODULES module widths, big id number in a circle at the right.
+SPOOL_QR_MAX_SCALE = 6            # cap the module scale so the QR stays compact
+SPOOL_QR_CIRCLE_GAP = 8           # minimum white gap between QR block and circle
+SPOOL_BAND_GAP_TOP = 4            # white gap between the circle region and the band
+SPOOL_CIRCLE_RIGHT_MARGIN = 4     # white margin between circle and the right edge
+SPOOL_CIRCLE_STROKE_WIDTH = 4     # circle outline width (px)
+SPOOL_CIRCLE_TEXT_PAD = 4         # min white gap between the digits and the ring
+SPOOL_NUMBER_MIN_FONT_SIZE = 8    # font search floor; always fits the circle
+SPOOL_BAND_TEXT_INSET = 8         # side padding for the band name
 
 # Input bounds.
 MAX_NAME_CHARS = 60               # hard cap on the stored/rendered name
@@ -210,24 +223,203 @@ def _truncate_to_fit(font: ImageFont.ImageFont, text: str, max_width: int) -> st
     return ellipsis
 
 
-def render_label_png(kind: str, ident: int, name: str) -> bytes:
-    """Render a 320x240 1-bit white-background PNG.
+def _qr_matrix(content: str) -> list[list[bool]]:
+    """Build the QR module matrix for ``content`` (module scale 1, border 4).
 
-    The QR code encodes ``bambuddy-kiosk:{kind}:{id}`` and is drawn with an
-    integral (integer) pixel-per-module scale and a >= 4 module quiet zone. The
-    human-readable ``name`` sits in a bounded text band at the bottom.
+    The border is QUIET_ZONE_MODULES on every side, so ``len(matrix)`` counts
+    the quiet zone and the payload modules together.
     """
-    data = f"bambuddy-kiosk:{kind}:{ident}"
-
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_L,
         box_size=1,
         border=QUIET_ZONE_MODULES,
     )
-    qr.add_data(data)
+    qr.add_data(content)
     qr.make(fit=True)
-    matrix = qr.get_matrix()
+    return qr.get_matrix()
+
+
+# Bold face for the spool number and band name. Resolved once and cached; the
+# first existing candidate path wins, otherwise the bitmap default font is
+# drawn with a 1px stroke in the same fill to fake the bold weight.
+BOLD_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+)
+_BOLD_FONT_PATH: str | None = None
+_BOLD_FONT_LOOKUP_DONE = False
+
+
+def _bold_font_path() -> str | None:
+    """Return the first existing bold TTF path, or None when none is installed."""
+    global _BOLD_FONT_PATH, _BOLD_FONT_LOOKUP_DONE
+    if not _BOLD_FONT_LOOKUP_DONE:
+        for candidate in BOLD_FONT_CANDIDATES:
+            if os.path.exists(candidate):
+                _BOLD_FONT_PATH = candidate
+                break
+        _BOLD_FONT_LOOKUP_DONE = True
+    return _BOLD_FONT_PATH
+
+
+def _bold_font(size: int) -> ImageFont.FreeTypeFont:
+    """Load the cached bold face at ``size`` (real TTF or faked-bold default)."""
+    path = _bold_font_path()
+    if path:
+        return ImageFont.truetype(path, size)
+    return ImageFont.load_default(size=size)
+
+
+def _number_ink_halfextent(
+    draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont
+) -> int:
+    """Half-extent of the ink bounding box used to size the enclosing circle.
+
+    Uses ``textbbox`` so the value covers the antialiased glyph extents; the
+    fake-bold fallback draws with ``stroke_width=1`` in the same fill, which
+    stays inside that box, so a single bound is safe for both font kinds.
+    """
+    box = draw.textbbox((0, 0), text, font=font, anchor="mm")
+    return max(box[2] - box[0], box[3] - box[1]) // 2
+
+
+def layout_spool(qr_module_count: int, ident: int) -> dict:
+    """Compute the spool-label geometry from the QR module count and the id.
+
+    Returns a dict with the QR placement (``qr_scale``, ``qr_left``,
+    ``qr_top``, ``qr_pixels``), the circle (``center_x``, ``center_y``,
+    ``radius``) and the band top (``band_top``, ``band_height``). The QR block
+    (including its quiet zone) is pinned to the left with a quiet zone of
+    exactly ``QUIET_ZONE_MODULES`` module widths; the circle is centered in
+    the remaining width. Neither overlaps the other or the bottom band.
+    """
+    band_top = IMAGE_HEIGHT - SPOOL_TEXT_BAND_HEIGHT
+    region_height = band_top - SPOOL_BAND_GAP_TOP
+
+    # Integral module scale: keep a quiet zone of QUIET_ZONE_MODULES module
+    # widths on both sides of the QR block and never cross the band.
+    width_limit = IMAGE_WIDTH - 2 * QUIET_ZONE_MODULES
+    scale = min(width_limit // qr_module_count, region_height // qr_module_count, SPOOL_QR_MAX_SCALE)
+    if scale < 1:
+        scale = 1
+    qr_pixels = qr_module_count * scale
+    # Exactly QUIET_ZONE_MODULES module widths of white before the first QR
+    # module column.
+    qr_left = QUIET_ZONE_MODULES * scale
+    qr_top = (region_height - qr_pixels) // 2
+
+    center_x = (qr_left + qr_pixels + IMAGE_WIDTH - SPOOL_CIRCLE_RIGHT_MARGIN) // 2
+    center_y = region_height // 2
+    radius_limit = min(
+        center_x - (qr_left + qr_pixels + SPOOL_QR_CIRCLE_GAP),
+        (IMAGE_WIDTH - SPOOL_CIRCLE_RIGHT_MARGIN) - center_x,
+        center_y,
+        region_height - 1 - center_y,
+    )
+    return {
+        "qr_scale": scale,
+        "qr_left": qr_left,
+        "qr_top": qr_top,
+        "qr_pixels": qr_pixels,
+        "center_x": center_x,
+        "center_y": center_y,
+        "radius_limit": max(1, radius_limit),
+        "band_top": band_top,
+        "band_height": SPOOL_TEXT_BAND_HEIGHT,
+    }
+
+
+def _draw_spool_number_circle(
+    draw: ImageDraw.ImageDraw, ident: int, layout: dict
+) -> None:
+    """Draw the id number inside a bold circle outline, sized to fit.
+
+    The circle radius is as large as the geometry allows; the font starts
+    large and shrinks until the ink bounding box fits inside the inner ring
+    with a fixed white padding. Never overflows the ring for any id width.
+    """
+    center_x = layout["center_x"]
+    center_y = layout["center_y"]
+    radius_limit = layout["radius_limit"]
+    digits = str(ident)
+    pad = SPOOL_CIRCLE_TEXT_PAD
+    stroke = SPOOL_CIRCLE_STROKE_WIDTH
+    # Half-thickness of the ring stroke; the stroke spans ring_center +- outer.
+    ring_outer = stroke // 2 + (1 if stroke % 2 else 0)
+
+    # Ring center radius as large as the geometry allows. PIL centers the
+    # stroke on the ellipse path, so a width-``stroke`` ring spans radii
+    # ``R-stroke+1 .. R``: the ink must clear ``R-stroke`` by ``pad`` px:
+    #   half + pad <= ring_center - stroke  and  ring_center + ring_outer <= limit
+    ring_center = radius_limit - ring_outer
+    font = None
+    half = 0
+    size = max(radius_limit, SPOOL_NUMBER_MIN_FONT_SIZE)
+    while size >= SPOOL_NUMBER_MIN_FONT_SIZE:
+        candidate = _bold_font(size)
+        half = _number_ink_halfextent(draw, digits, candidate)
+        if half + pad <= ring_center - stroke:
+            font = candidate
+            break
+        size -= 1
+    if font is None:
+        size = SPOOL_NUMBER_MIN_FONT_SIZE
+        font = _bold_font(size)
+        half = _number_ink_halfextent(draw, digits, font)
+
+    box = [
+        center_x - ring_center,
+        center_y - ring_center,
+        center_x + ring_center,
+        center_y + ring_center,
+    ]
+    draw.ellipse(box, outline=0, width=stroke)
+
+    is_fake_bold = _bold_font_path() is None
+    if is_fake_bold:
+        draw.text(
+            (center_x, center_y),
+            digits,
+            font=font,
+            fill=0,
+            anchor="mm",
+            stroke_width=1,
+            stroke_fill=0,
+        )
+    else:
+        draw.text((center_x, center_y), digits, font=font, fill=0, anchor="mm")
+
+
+def render_label_png(kind: str, ident: int, name: str) -> bytes:
+    """Render a 320x240 1-bit white-background PNG.
+
+    The QR code encodes ``bambuddy-kiosk:{kind}:{id}`` and is drawn with an
+    integral (integer) pixel-per-module scale and a >= 4 module quiet zone.
+
+    Location labels keep the legacy centered layout. Spool labels pin the QR
+    to the left, draw the spool number in a bold circle to its right, and put
+    the name in a solid black band with bold white text at the bottom.
+    """
+    data = f"bambuddy-kiosk:{kind}:{ident}"
+
+    image = Image.new("1", (IMAGE_WIDTH, IMAGE_HEIGHT), 1)  # 1 = white
+    draw = ImageDraw.Draw(image)
+
+    if kind == "spool":
+        _render_spool_label(draw, data, ident, name)
+    else:
+        _render_location_label(draw, data, name)
+
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _render_location_label(draw: ImageDraw.ImageDraw, data: str, name: str) -> None:
+    """Legacy centered layout (unchanged): centered QR + regular dark name."""
+    matrix = _qr_matrix(data)
     module_count = len(matrix)
 
     # Integral module size. The QR may never overlap the text band.
@@ -237,21 +429,10 @@ def render_label_png(kind: str, ident: int, name: str) -> bytes:
         scale = 1
     qr_pixels = module_count * scale
 
-    image = Image.new("1", (IMAGE_WIDTH, IMAGE_HEIGHT), 1)  # 1 = white
-    draw = ImageDraw.Draw(image)
-
     left = (IMAGE_WIDTH - qr_pixels) // 2
     top = QR_REGION_TOP_MARGIN + (region_height - qr_pixels) // 2
 
-    for row_index, row in enumerate(matrix):
-        for col_index, is_dark in enumerate(row):
-            if is_dark:
-                x0 = left + col_index * scale
-                y0 = top + row_index * scale
-                draw.rectangle(
-                    [x0, y0, x0 + scale - 1, y0 + scale - 1],
-                    fill=0,  # 0 = black
-                )
+    _blit_qr_modules(draw, matrix, left, top, scale)
 
     if name:
         font = ImageFont.load_default(size=TEXT_FONT_SIZE)
@@ -265,9 +446,55 @@ def render_label_png(kind: str, ident: int, name: str) -> bytes:
             anchor="mm",
         )
 
-    buffer = io.BytesIO()
-    image.save(buffer, format="PNG")
-    return buffer.getvalue()
+
+def _render_spool_label(draw: ImageDraw.ImageDraw, data: str, ident: int, name: str) -> None:
+    """Spool layout: left QR, big id in a circle, black band with bold name."""
+    matrix = _qr_matrix(data)
+    module_count = len(matrix)
+
+    layout = layout_spool(module_count, ident)
+    _blit_qr_modules(
+        draw, matrix, layout["qr_left"], layout["qr_top"], layout["qr_scale"]
+    )
+
+    _draw_spool_number_circle(draw, ident, layout)
+
+    band_top = layout["band_top"]
+    draw.rectangle(
+        [0, band_top, IMAGE_WIDTH - 1, IMAGE_HEIGHT - 1],
+        fill=0,  # solid black band
+    )
+
+    if name:
+        font = _bold_font(SPOOL_NAME_FONT_SIZE)
+        max_text_width = IMAGE_WIDTH - 2 * SPOOL_BAND_TEXT_INSET
+        fitted_name = _truncate_to_fit(font, name, max_text_width)
+        draw.text(
+            (IMAGE_WIDTH // 2, band_top + SPOOL_TEXT_BAND_HEIGHT // 2),
+            fitted_name,
+            font=font,
+            fill=1,  # white on the black band
+            anchor="mm",
+        )
+
+
+def _blit_qr_modules(
+    draw: ImageDraw.ImageDraw,
+    matrix: list[list[bool]],
+    left: int,
+    top: int,
+    scale: int,
+) -> None:
+    """Paint the dark QR modules as scale-by-scale black squares."""
+    for row_index, row in enumerate(matrix):
+        for col_index, is_dark in enumerate(row):
+            if is_dark:
+                x0 = left + col_index * scale
+                y0 = top + row_index * scale
+                draw.rectangle(
+                    [x0, y0, x0 + scale - 1, y0 + scale - 1],
+                    fill=0,  # 0 = black
+                )
 
 
 # ---------------------------------------------------------------------------

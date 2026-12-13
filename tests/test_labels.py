@@ -430,12 +430,23 @@ class LabelAgentPrintTests(unittest.TestCase):
 
 class LabelAgentRenderTests(unittest.TestCase):
     def test_rendered_png_dimensions_and_color(self):
-        data = agent.render_label_png("spool", 12345, "PLA WHITE")
+        data = agent.render_label_png("location", 12345, "PLA WHITE")
         width, height, bit_depth, color_type = _png_dimensions(data)
         self.assertEqual(width, 320)
         self.assertEqual(height, 240)
         self.assertEqual(bit_depth, 1)
         self.assertEqual(color_type, 0)
+
+    def test_rendered_spool_png_dimensions_and_mode(self):
+        from PIL import Image  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        for ident in (7, 123, 4567, 123456):
+            data = agent.render_label_png("spool", ident, "PLA WHITE")
+            img = Image.open(io.BytesIO(data))
+            self.assertEqual(img.mode, "1")
+            self.assertEqual(img.size, (320, 240))
+            self.assertEqual(img.getpixel((0, 0)), 255)  # white background
 
     def test_rendered_png_has_white_quiet_zone(self):
         data = agent.render_label_png("location", 9, "Shelf 9")
@@ -466,6 +477,184 @@ class LabelAgentRenderTests(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 agent._print_label(b"\x89PNG")
+
+
+class _LabelImage:
+    """Decode a rendered label into a mode-1 PIL image plus helpers."""
+
+    def __init__(self, data: bytes):
+        from PIL import Image  # noqa: PLC0415
+        import io  # noqa: PLC0415
+
+        self.image = Image.open(io.BytesIO(data))
+        self.pixels = self.image.load()
+
+    def dark(self, x: int, y: int) -> bool:
+        return self.pixels[x, y] == 0
+
+    def dark_count_in_row(self, y: int, x0: int = 0, x1: int = agent.IMAGE_WIDTH) -> int:
+        return sum(1 for x in range(x0, x1) if self.dark(x, y))
+
+    def dark_count_in_col(self, x: int, y0: int, y1: int) -> int:
+        return sum(1 for y in range(y0, y1) if self.dark(x, y))
+
+
+class SpoolLabelLayoutTests(unittest.TestCase):
+    """Geometry of the spool layout: left QR, circled number, black band."""
+
+    def _render(self, ident: int, name: str = "Bambu PLA Basic Black") -> _LabelImage:
+        return _LabelImage(agent.render_label_png("spool", ident, name))
+
+    def _layout(self, ident: int) -> dict:
+        matrix = agent._qr_matrix(f"bambuddy-kiosk:spool:{ident}")
+        return agent.layout_spool(len(matrix), ident)
+
+    def test_qr_left_with_exactly_four_module_quiet_zone(self):
+        # The leftmost QR module column must sit exactly QUIET_ZONE_MODULES
+        # module widths from the image edge: the pixels before it are white.
+        for ident in (7, 123, 4567):
+            layout = self._layout(ident)
+            scale = layout["qr_scale"]
+            self.assertEqual(layout["qr_left"], agent.QUIET_ZONE_MODULES * scale)
+            img = self._render(ident)
+            quiet_width = agent.QUIET_ZONE_MODULES * scale
+            for x in range(quiet_width):
+                self.assertEqual(
+                    img.dark_count_in_col(x, 0, layout["band_top"]),
+                    0,
+                    f"column {x} above the band must be quiet (white)",
+                )
+            # The first QR payload column sits a further 4 modules in (the
+            # matrix carries its own border), so ink starts there.
+            first_module = quiet_width + agent.QUIET_ZONE_MODULES * scale
+            self.assertGreater(img.dark_count_in_col(first_module, 0, 196), 0)
+
+    def test_spool_qr_decodes_when_opencv_available(self):
+        """Decode the rendered QR (when cv2 is importable) and check placement."""
+        try:
+            import cv2  # noqa: PLC0415
+        except ImportError:
+            self.skipTest("cv2 not available")
+        import numpy  # noqa: PLC0415
+
+        for ident in (7, 123, 4567):
+            data = agent.render_label_png("spool", ident, "Bambu PLA Basic Black")
+            arr = numpy.asarray(_LabelImage(data).image.convert("L"))
+            detector = cv2.QRCodeDetector()
+            ok, decoded, points, _ = detector.detectAndDecodeMulti(arr)
+            self.assertTrue(ok)
+            self.assertIn(f"bambuddy-kiosk:spool:{ident}", list(decoded))
+            # The detected QR corner must be in the left half of the label.
+            corner_x = min(float(pt[0]) for pt in points[0])
+            self.assertLess(corner_x, agent.IMAGE_WIDTH / 2)
+
+    def test_bottom_band_is_solid_black_full_width(self):
+        for ident in (7, 123, 4567):
+            layout = self._layout(ident)
+            img = self._render(ident)
+            band_top = layout["band_top"]
+            self.assertEqual(band_top, agent.IMAGE_HEIGHT - agent.SPOOL_TEXT_BAND_HEIGHT)
+            # The band's first and last rows are solid black across the width
+            # (they carry no glyphs).
+            for y in (band_top, agent.IMAGE_HEIGHT - 1):
+                self.assertEqual(img.dark_count_in_row(y), agent.IMAGE_WIDTH)
+            # Rows above the band are mostly white (QR + circle ink only).
+            for y in (10, 60, 100, band_top - 1):
+                self.assertLess(img.dark_count_in_row(y), agent.IMAGE_WIDTH / 2)
+
+    def test_circle_and_qr_do_not_overlap(self):
+        for ident in (1, 7, 42, 123, 4567, 123456, 2147483647):
+            layout = self._layout(ident)
+            qr_right = layout["qr_left"] + layout["qr_pixels"]
+            img = self._render(ident, "N")
+            # Right of the QR block: the circle ink; left of it: only the QR.
+            # The gap columns between them must be blank white.
+            gap_l = qr_right
+            gap_r = layout["center_x"] - layout["radius_limit"]
+            for x in range(gap_l, max(gap_l, gap_r - 1)):
+                self.assertEqual(
+                    img.dark_count_in_col(x, 0, layout["band_top"]),
+                    0,
+                    f"gap column {x} must be white (ident {ident})",
+                )
+            # Circle ink exists right of the gap and stays inside its bounds.
+            ring = [
+                (x, y)
+                for y in range(layout["band_top"])
+                for x in range(gap_r - 1, agent.IMAGE_WIDTH)
+                if img.dark(x, y)
+            ]
+            self.assertTrue(ring)
+            for x, y in ring:
+                self.assertGreaterEqual(x, layout["center_x"] - layout["radius_limit"] - 1)
+                self.assertLessEqual(x, layout["center_x"] + layout["radius_limit"] + 1)
+                self.assertGreaterEqual(y, layout["center_y"] - layout["radius_limit"] - 1)
+                self.assertLessEqual(y, layout["center_y"] + layout["radius_limit"] + 1)
+
+    def test_number_stays_inside_circle_bounds(self):
+        # 4- and 6-digit ids: the digit ink must sit strictly inside the ring
+        # (radius <= ring inner edge) and be centered in the circle.
+        import math  # noqa: PLC0415
+
+        for ident in (4567, 123456, 2147483647):
+            layout = self._layout(ident)
+            img = self._render(ident, "N")
+            cx, cy = layout["center_x"], layout["center_y"]
+            ring_center = layout["radius_limit"] - agent.SPOOL_CIRCLE_STROKE_WIDTH // 2
+            inner = ring_center - agent.SPOOL_CIRCLE_STROKE_WIDTH
+            max_ink = 0.0
+            ink_points = 0
+            for y in range(layout["band_top"]):
+                for x in range(cx - ring_center, cx + ring_center + 1):
+                    if not img.dark(x, y):
+                        continue
+                    dist = math.hypot(x - cx, y - cy)
+                    if dist <= inner - 1:
+                        max_ink = max(max_ink, dist)
+                        ink_points += 1
+            self.assertGreater(ink_points, 50, "digit ink must exist inside the ring")
+            self.assertLessEqual(max_ink, inner - agent.SPOOL_CIRCLE_TEXT_PAD + 1)
+
+    def test_layout_helper_exposes_testable_geometry(self):
+        layout = self._layout(123)
+        self.assertEqual(layout["qr_left"], agent.QUIET_ZONE_MODULES * layout["qr_scale"])
+        self.assertEqual(layout["band_top"], 196)
+        self.assertEqual(layout["band_height"], agent.SPOOL_TEXT_BAND_HEIGHT)
+        # Circle centered in the width right of the QR block.
+        qr_right = layout["qr_left"] + layout["qr_pixels"]
+        self.assertEqual(
+            layout["center_x"],
+            (qr_right + agent.IMAGE_WIDTH - agent.SPOOL_CIRCLE_RIGHT_MARGIN) // 2,
+        )
+        self.assertGreaterEqual(layout["radius_limit"], 8)
+        # Circle never crosses the band or the right edge.
+        self.assertLessEqual(
+            layout["center_y"] + layout["radius_limit"], layout["band_top"] - 1
+        )
+        self.assertLessEqual(
+            layout["center_x"] + layout["radius_limit"],
+            agent.IMAGE_WIDTH - agent.SPOOL_CIRCLE_RIGHT_MARGIN,
+        )
+
+    def test_long_name_is_truncated_to_band_width(self):
+        from PIL import ImageFont  # noqa: PLC0415
+
+        font = agent._bold_font(agent.SPOOL_NAME_FONT_SIZE)
+        max_w = agent.IMAGE_WIDTH - 2 * agent.SPOOL_BAND_TEXT_INSET
+        fitted = agent._truncate_to_fit(font, "Bambu PLA Basic Black", max_w)
+        self.assertLessEqual(font.getlength(fitted), max_w)
+        # The full name does not fit at the bold size, so it must be truncated.
+        self.assertNotEqual(fitted, "Bambu PLA Basic Black")
+        self.assertTrue(fitted.endswith("..."))
+
+    def test_band_name_fits_even_for_max_length_names(self):
+        img = self._render(1, "A" * 60)
+        layout = self._layout(1)
+        max_w = agent.IMAGE_WIDTH - 2 * agent.SPOOL_BAND_TEXT_INSET
+        # No white (text) pixel may appear in the side padding columns.
+        for y in range(layout["band_top"], agent.IMAGE_HEIGHT):
+            for x in list(range(0, 2)) + list(range(agent.IMAGE_WIDTH - 2, agent.IMAGE_WIDTH)):
+                self.assertTrue(img.dark(x, y), f"band margin pixel ({x},{y}) must stay black")
 
 
 if __name__ == "__main__":
