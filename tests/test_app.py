@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 import bambuddy  # noqa: F401  (provides PlacementCleanupError for a partial test)
+import requests  # noqa: F401  (label-agent failure mapping)
 
 # Ensure the repo root is importable when discovery is started elsewhere.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -305,6 +306,88 @@ class CreateSpoolTest(FacadeTestCase):
         resp = self._post_json("/api/spools", {"name": "a" * 201, "material": "m", "color": "c", "weight": 1})
         self.assertEqual(resp.status_code, 400)
 
+    def test_create_spool_accepts_optional_brand_and_color_name(self):
+        resp = self._post_json(
+            "/api/spools",
+            {"name": "X", "material": "PLA", "color": "Red", "weight": 1000, "brand": "Bambu Lab", "colorName": "Jade White"},
+        )
+        self.assertEqual(resp.status_code, 201)
+        self.assertIsInstance(resp.get_json()["id"], int)
+
+    def test_create_spool_forwards_brand_and_color_name_to_backend(self):
+        live = app_mod._LIVE_INSTANCE
+        with mock.patch.object(live, "create_spool", wraps=live.create_spool) as create:
+            resp = self._post_json(
+                "/api/spools",
+                {"name": "X", "material": "PLA", "color": "Red", "weight": 1000, "brand": "Bambu Lab", "colorName": "Jade White"},
+            )
+        self.assertEqual(resp.status_code, 201)
+        create.assert_called_once()
+        sent = create.call_args[0][0]
+        self.assertEqual(sent["brand"], "Bambu Lab")
+        self.assertEqual(sent["colorName"], "Jade White")
+        self.assertEqual(sent["name"], "X")
+        self.assertEqual(sent["material"], "PLA")
+        self.assertEqual(sent["weight"], 1000)
+
+    def test_create_spool_omits_brand_and_color_name_when_absent(self):
+        live = app_mod._LIVE_INSTANCE
+        with mock.patch.object(live, "create_spool", wraps=live.create_spool) as create:
+            resp = self._post_json("/api/spools", {"name": "X", "material": "PLA", "color": "Red", "weight": 1})
+        self.assertEqual(resp.status_code, 201)
+        create.assert_called_once()
+        sent = create.call_args[0][0]
+        self.assertNotIn("brand", sent)
+        self.assertNotIn("colorName", sent)
+
+    def test_rejects_non_string_brand(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1, "brand": 7})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("brand", resp.get_json()["error"])
+
+    def test_rejects_blank_brand(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1, "brand": "   "})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("brand", resp.get_json()["error"])
+
+    def test_rejects_too_long_brand(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1, "brand": "a" * 65})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("brand", resp.get_json()["error"])
+
+    def test_rejects_non_string_color_name(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1, "colorName": ["Jade"]})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("colorName", resp.get_json()["error"])
+
+    def test_rejects_too_long_color_name(self):
+        resp = self._post_json("/api/spools", {"name": "x", "material": "m", "color": "c", "weight": 1, "colorName": "c" * 65})
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("colorName", resp.get_json()["error"])
+
+    def test_brand_and_color_name_are_trimmed(self):
+        live = app_mod._LIVE_INSTANCE
+        with mock.patch.object(live, "create_spool", wraps=live.create_spool) as create:
+            resp = self._post_json(
+                "/api/spools",
+                {"name": "x", "material": "m", "color": "c", "weight": 1, "brand": "  Bambu  ", "colorName": "  Jade  "},
+            )
+        self.assertEqual(resp.status_code, 201)
+        sent = create.call_args[0][0]
+        self.assertEqual(sent["brand"], "Bambu")
+        self.assertEqual(sent["colorName"], "Jade")
+
+    def test_demo_stores_supplied_brand_and_color_name(self):
+        live = self._make_demo()
+        resp = self._post_json(
+            "/api/spools",
+            {"name": "X", "material": "PLA", "color": "#1f1f1f", "weight": 1000, "brand": "Bambu Lab", "colorName": "Jade White"},
+        )
+        self.assertEqual(resp.status_code, 201)
+        created = live._spools[-1]
+        self.assertEqual(created["brand"], "Bambu Lab")
+        self.assertEqual(created["colorName"], "Jade White")
+
 
 # --------------------------------------------------------------------------- #
 # Assign                                                                      #
@@ -467,6 +550,25 @@ class IdempotencyTest(FacadeTestCase):
         self.assertEqual(resp.status_code, 409)
         self.assertIn("error", resp.get_json())
 
+    def test_idempotency_hash_differs_with_brand(self):
+        base = {"name": "a", "material": "m", "color": "c", "weight": 1}
+        self.assertNotEqual(
+            app_mod._request_hash({**base, "brand": "One"}),
+            app_mod._request_hash({**base, "brand": "Two"}),
+        )
+        self.assertNotEqual(
+            app_mod._request_hash({**base, "colorName": "Jade"}),
+            app_mod._request_hash({**base, "colorName": "Azure"}),
+        )
+
+    def test_same_key_different_brand_conflicts(self):
+        headers = {"Idempotency-Key": "brand-key"}
+        base = {"name": "a", "material": "m", "color": "c", "weight": 1}
+        self.assertEqual(self._post_json("/api/spools", {**base, "brand": "One"}, headers).status_code, 201)
+        resp = self._post_json("/api/spools", {**base, "brand": "Two"}, headers)
+        self.assertEqual(resp.status_code, 409)
+        self.assertIn("error", resp.get_json())
+
     def test_ambiguous_pending_attempt_rejected(self):
         key = "pending-key"
         payload = {"name": "n", "material": "m", "color": "c", "weight": 1}
@@ -601,12 +703,82 @@ class LabelTest(FacadeTestCase):
             post.assert_not_called()
 
     def test_upstream_error_sanitised(self):
-        # The agent returns a 500 with an opaque body; client sees only our message.
+        # The agent returns a 500 (unmapped) with an opaque body; client sees only
+        # our fixed message, never the agent's raw body.
         with mock.patch("app.requests.post") as post:
             post.return_value = StubResponse(500)
             resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
             self.assertEqual(resp.status_code, 502)
-            self.assertEqual(resp.get_json()["error"], "label agent error")
+            self.assertEqual(resp.get_json()["error"], "Label service error.")
+            self.assertNotIn("500", resp.get_data(as_text=True))
+
+    def test_label_agent_status_mapping(self):
+        # Each non-2xx agent status maps to exactly the fixed (status, message)
+        # pair; the agent's raw body is never passed through to the client.
+        cases = [
+            (409, 409, "Printer is busy with another label. Try again in a moment."),
+            (502, 502, "Printer did not respond. Check that it is on and has labels loaded."),
+            (504, 504, "Printer timed out. Check whether a label came out before retrying."),
+            (401, 502, "Label service rejected the kiosk's token. Check LABEL_AGENT_TOKEN."),
+            (400, 502, "Label service rejected the request."),
+            (413, 502, "Label service rejected the request."),
+        ]
+        for agent_status, expected_status, expected_message in cases:
+            with self.subTest(agent_status=agent_status):
+                with mock.patch("app.requests.post") as post:
+                    post.return_value = StubResponse(agent_status)
+                    resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+                    self.assertEqual(resp.status_code, expected_status)
+                    self.assertEqual(resp.get_json()["error"], expected_message)
+
+    def test_label_agent_token_rejected_maps_to_502(self):
+        # Agent 401 (bad token) is a kiosk-side failure, not a client error, so it
+        # is surfaced as 502 with a message pointing at LABEL_AGENT_TOKEN.
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(401)
+            resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+            self.assertEqual(resp.status_code, 502)
+            self.assertIn("LABEL_AGENT_TOKEN", resp.get_json()["error"])
+
+    def test_label_agent_connection_error_maps_to_502(self):
+        # A refused/unreachable label service (requests.ConnectionError) maps to
+        # 502 "Label service is not running." and logs a line without the token.
+        with mock.patch("app.requests.post", side_effect=requests.exceptions.ConnectionError("refused")):
+            with self.assertLogs("bambuddy_kiosk", level="ERROR") as logs:
+                resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.get_json()["error"], "Label service is not running.")
+        self.assertTrue(any("unreachable" in record for record in logs.output))
+        for record in logs.output:
+            self.assertNotIn("tok-123", record)
+
+    def test_label_agent_timeout_maps_to_504(self):
+        # A requests timeout (the service never answered) maps to 504 with the
+        # same timeout message and logs a line without the token.
+        with mock.patch("app.requests.post", side_effect=requests.exceptions.Timeout("timed out")):
+            with self.assertLogs("bambuddy_kiosk", level="ERROR") as logs:
+                resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+        self.assertEqual(resp.status_code, 504)
+        self.assertEqual(
+            resp.get_json()["error"],
+            "Printer timed out. Check whether a label came out before retrying.",
+        )
+        self.assertTrue(any("printer_timeout" in record for record in logs.output))
+        for record in logs.output:
+            self.assertNotIn("tok-123", record)
+
+    def test_label_agent_failure_logged_without_token(self):
+        # Every label-agent failure emits one ERROR line on the kiosk logger that
+        # carries the status + category and never leaks the token.
+        with mock.patch("app.requests.post") as post:
+            post.return_value = StubResponse(502)
+            with self.assertLogs("bambuddy_kiosk", level="ERROR") as logs:
+                resp = self._post_json("/api/labels", {"kind": "spool", "id": 10})
+        self.assertEqual(resp.status_code, 502)
+        self.assertEqual(resp.get_json()["error"], "Printer did not respond. Check that it is on and has labels loaded.")
+        self.assertTrue(any("printer_unresponsive" in record for record in logs.output))
+        for record in logs.output:
+            self.assertNotIn("tok-123", record)
 
     def test_redirect_not_followed_and_rejected(self):
         with mock.patch("app.requests.post") as post:

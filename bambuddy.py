@@ -694,17 +694,26 @@ class Live:
     def create_spool(self, spool: dict) -> int:
         """Create a spool and return its numeric id.
 
-        The kiosk passes ``{name, material, color, weight}``. ``name`` is
-        stored as the brand, ``material`` as the material, ``color`` as the
-        RGBA swatch and ``weight`` as the label (nominal) weight. We never
-        write a used weight: a fresh spool starts empty, so its remaining
-        weight equals the label weight.
+        The kiosk passes ``{name, material, color, weight, brand?, colorName?}``.
+        When ``brand`` is supplied it is stored as the upstream brand; when it is
+        absent the legacy behaviour is kept and ``name`` is stored as the brand.
+        ``material`` is stored as the material, ``color`` as the RGBA swatch,
+        ``weight`` as the label (nominal) weight and, when supplied, ``colorName``
+        as the upstream ``color_name``. We never write a used weight: a fresh spool
+        starts empty, so its remaining weight equals the label weight.
         """
         material = str(spool.get("material") or "").strip()
         if not material:
             raise ValueError("material is required to create a spool")
 
-        name = str(spool.get("name") or "").strip() or None
+        # Brand: prefer an explicit brand; only fall back to the name (today's
+        # behaviour) when no brand was supplied.
+        brand = str(spool.get("brand") or "").strip() or None
+        if not brand:
+            brand = str(spool.get("name") or "").strip() or None
+
+        color_name = str(spool.get("colorName") or "").strip() or None
+
         rgba = _color_to_rgba(spool.get("color"))
         weight = _coerce_int(spool.get("weight"), "spool.weight")
         label_weight = weight if (weight is not None and weight > 0) else 1000
@@ -713,8 +722,10 @@ class Live:
             "material": material,
             "label_weight": label_weight,
         }
-        if name:
-            payload["brand"] = name
+        if brand:
+            payload["brand"] = brand
+        if color_name:
+            payload["color_name"] = color_name
         if rgba:
             payload["rgba"] = rgba
 

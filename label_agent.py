@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import hmac
 import io
+import logging
 import os
 import shutil
 import subprocess
@@ -36,6 +37,11 @@ import threading
 import qrcode
 from flask import Flask, jsonify, request
 from PIL import Image, ImageDraw, ImageFont
+
+# Logger used for the agent's sanitized failure lines. Gunicorn captures the
+# worker stderr, so these records land in the label-agent error log. The bearer
+# token, request headers and environment are never logged.
+_LOGGER = logging.getLogger("label_agent")
 
 # ---------------------------------------------------------------------------
 # Configuration (all read from the environment at call time; no secrets logged)
@@ -773,6 +779,20 @@ def _print_timeout() -> int:
     return max(MIN_PRINT_TIMEOUT_SECONDS, min(MAX_PRINT_TIMEOUT_SECONDS, value))
 
 
+def _driver_stderr_tail(stderr) -> str:
+    """Return the last 300 chars of the driver stderr with control chars stripped.
+
+    The driver's raw output is never echoed to the client (the HTTP response
+    stays a fixed sanitized string), but the tail is logged for diagnosis. Bytes
+    are decoded defensively; bad glyphs never break a failure path.
+    """
+    text = stderr or ""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", "replace")
+    clean = "".join(ch for ch in text if ch >= " " and ch != "\x7f")
+    return clean[-300:]
+
+
 def _print_label(png_bytes: bytes) -> None:
     """Write ``png_bytes`` to a secure temp file and run the driver once.
 
@@ -815,13 +835,17 @@ def _print_label(png_bytes: bytes) -> None:
             result = subprocess.run(
                 argv,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 text=True,
                 timeout=timeout,
                 check=False,
             )
             if result.returncode != 0:
-                raise RuntimeError(f"driver exited {result.returncode}")
+                # Capture only the stderr tail (control chars stripped) for the log;
+                # the client still gets a fixed, sanitized message.
+                error = RuntimeError(f"driver exited {result.returncode}")
+                error.driver_stderr_tail = _driver_stderr_tail(result.stderr)
+                raise error
         finally:
             _PRINT_LOCK.release()
     finally:
@@ -860,16 +884,23 @@ def print_label() -> tuple["flask.Response", int]:
 
     try:
         png_bytes = render_label_png(kind, ident, name, brand, material, color)
-    except Exception:  # noqa: BLE001 - any render failure is a server error
+    except Exception as exc:  # noqa: BLE001 - any render failure is a server error
+        _LOGGER.error("%s: render failed", type(exc).__name__)
         return jsonify({"status": "error", "error": ERR_RENDER}), 500
 
     try:
         _print_label(png_bytes)
     except PrinterBusy:
         return jsonify({"status": "error", "error": ERR_BUSY}), 409
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        _LOGGER.error("%s: print timed out", type(exc).__name__)
         return jsonify({"status": "error", "error": ERR_TIMEOUT}), 504
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError) as exc:
+        tail = getattr(exc, "driver_stderr_tail", None)
+        if tail is not None:
+            _LOGGER.error("%s: %s: %s", type(exc).__name__, exc, tail)
+        else:
+            _LOGGER.error("%s: %s", type(exc).__name__, exc)
         return jsonify({"status": "error", "error": ERR_PRINT}), 502
 
     # The subprocess exited 0 - and only now do we report success.

@@ -134,17 +134,21 @@ class Live:
     def create_spool(self, data):
         # The wizard ``name`` maps to a brand only when it matches an existing
         # spool's name (the seed inventory); otherwise the spool has no brand.
-        brand = next(
+        # An explicit ``brand`` in the request overrides that fallback.
+        brand = data.get("brand") or next(
             (s.get("brand") for s in self._spools if s.get("name") == data["name"]),
             None,
         )
+        # An explicit ``colorName`` in the request is stored as-is; otherwise the
+        # legacy fallback derives a non-hex colour word (None for a hex value).
+        color_name = data.get("colorName") or _color_word(data["color"])
         spool = {
             "id": self._next_id,
             "name": data["name"],
             "brand": brand,
             "material": data["material"],
             "color": data["color"],
-            "colorName": _color_word(data["color"]),
+            "colorName": color_name,
             "weight": data["weight"],
             "location": None,
             "printer": None,

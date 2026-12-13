@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -39,6 +40,10 @@ from werkzeug.exceptions import HTTPException
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 app = Flask(__name__)
+
+# Logger for the kiosk's own failure lines (label agent failures, in particular).
+# The kiosk never logs the upstream token, request headers or environment values.
+_LOGGER = logging.getLogger("bambuddy_kiosk")
 
 
 # --------------------------------------------------------------------------- #
@@ -614,7 +619,7 @@ def api_create_spool():
     data, err = _require_json()
     if err:
         return err
-    err = _reject_unknown(data, {"name", "material", "color", "weight"})
+    err = _reject_unknown(data, {"name", "material", "color", "weight", "brand", "colorName"})
     if err:
         return err
 
@@ -632,6 +637,19 @@ def api_create_spool():
         return err
 
     payload = {"name": name, "material": material, "color": color, "weight": weight}
+
+    # Optional brand / colorName (trimmed, 1..64 chars). Both are included in the
+    # idempotency hash so a retry with different values is not treated as a replay.
+    if "brand" in data:
+        brand, err = _v_text(data["brand"], "brand", 64)
+        if err:
+            return err
+        payload["brand"] = brand
+    if "colorName" in data:
+        color_name, err = _v_text(data["colorName"], "colorName", 64)
+        if err:
+            return err
+        payload["colorName"] = color_name
 
     key = _idempotency_key()
     if key:
@@ -867,6 +885,23 @@ def _label_agent_payload(kind: str, ident: int, name: str, item: dict) -> dict:
     return payload
 
 
+# Fixed, sanitised responses for label-agent failures. The agent's raw body is
+# never passed through; every non-2xx status is mapped to a fixed message, and
+# each category is only ever logged (never a secret) on the kiosk side.
+# Keys are the agent's HTTP status; the value is (kiosk status, message, category).
+_LABEL_ERROR_MAP = {
+    400: (502, "Label service rejected the request.", "bad_request"),
+    401: (502, "Label service rejected the kiosk's token. Check LABEL_AGENT_TOKEN.", "token_rejected"),
+    409: (409, "Printer is busy with another label. Try again in a moment.", "busy"),
+    413: (502, "Label service rejected the request.", "bad_request"),
+    502: (502, "Printer did not respond. Check that it is on and has labels loaded.", "printer_unresponsive"),
+    504: (504, "Printer timed out. Check whether a label came out before retrying.", "printer_timeout"),
+}
+_LABEL_UNREACHABLE = (502, "Label service is not running.", "unreachable")
+_LABEL_TIMEOUT = (504, "Printer timed out. Check whether a label came out before retrying.", "printer_timeout")
+_LABEL_OTHER = (502, "Label service error.", "label_error")
+
+
 @app.route("/api/labels", methods=["POST"])
 def api_label():
     origin_err = _check_origin()
@@ -914,11 +949,21 @@ def api_label():
             timeout=_label_timeout(),
             allow_redirects=False,
         )
+    except requests.exceptions.Timeout:
+        status, message, category = _LABEL_TIMEOUT
+        _LOGGER.error("label agent failure: %s %s", status, category)
+        return _err(message, status)
     except requests.RequestException:
-        return _err("label agent unreachable", 502)
+        status, message, category = _LABEL_UNREACHABLE
+        _LOGGER.error("label agent failure: %s %s", status, category)
+        return _err(message, status)
 
     if response.status_code < 200 or response.status_code >= 300:
-        return _err("label agent error", 502)
+        status, message, category = _LABEL_ERROR_MAP.get(
+            response.status_code, _LABEL_OTHER
+        )
+        _LOGGER.error("label agent failure: %s %s", status, category)
+        return _err(message, status)
     return jsonify({"ok": True})
 
 

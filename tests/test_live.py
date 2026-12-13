@@ -702,6 +702,37 @@ class CreateSpoolTests(unittest.TestCase):
             {"material": "PETG", "brand": "X", "label_weight": 1000},
         )
 
+    def test_create_spool_uses_supplied_brand_not_name(self):
+        # When an explicit ``brand`` is given it is stored as the upstream brand,
+        # replacing (not combined with) the legacy ``name``-as-brand behaviour.
+        transport = RecordingTransport(_resp_json({"id": 9}))
+        live = make_live(transport)
+        live.create_spool({"name": "Sunlu", "brand": "Bambu Lab", "material": "PLA", "color": "#1f1f1f", "weight": 1000})
+        self.assertEqual(
+            json.loads(transport.last["data"]),
+            {"material": "PLA", "brand": "Bambu Lab", "rgba": "1F1F1FFF", "label_weight": 1000},
+        )
+
+    def test_create_spool_forwards_color_name_when_supplied(self):
+        # A supplied ``colorName`` is sent upstream as ``color_name``.
+        transport = RecordingTransport(_resp_json({"id": 9}))
+        live = make_live(transport)
+        live.create_spool({"name": "Sunlu", "material": "PLA", "color": "#1f1f1f", "weight": 1000, "colorName": "Jade White"})
+        self.assertEqual(
+            json.loads(transport.last["data"]),
+            {"material": "PLA", "brand": "Sunlu", "rgba": "1F1F1FFF", "label_weight": 1000, "color_name": "Jade White"},
+        )
+
+    def test_create_spool_omits_color_name_and_uses_name_brand_when_absent(self):
+        # Without ``brand`` or ``colorName``, name still becomes the brand and no
+        # ``color_name`` key is sent (unchanged legacy behaviour).
+        transport = RecordingTransport(_resp_json({"id": 9}))
+        live = make_live(transport)
+        live.create_spool({"name": "Sunlu", "material": "PLA", "color": "#1f1f1f", "weight": 1000})
+        payload = json.loads(transport.last["data"])
+        self.assertEqual(payload["brand"], "Sunlu")
+        self.assertNotIn("color_name", payload)
+
 
 class AssignTests(unittest.TestCase):
     def _calls(self, transport):

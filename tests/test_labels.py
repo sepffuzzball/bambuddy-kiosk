@@ -378,9 +378,10 @@ class LabelAgentPrintTests(unittest.TestCase):
         kwargs = run.call_args.kwargs
         self.assertIsInstance(kwargs["timeout"], int)
         self.assertTrue(agent.MIN_PRINT_TIMEOUT_SECONDS <= kwargs["timeout"] <= agent.MAX_PRINT_TIMEOUT_SECONDS)
-        # Raw driver output must not be captured or echoed to the client.
+        # Raw driver output must not be echoed to the client; stdout is discarded
+        # and only the stderr is captured (as a pipe) for the failure log.
         self.assertIs(kwargs["stdout"], subprocess.DEVNULL)
-        self.assertIs(kwargs["stderr"], subprocess.DEVNULL)
+        self.assertIs(kwargs["stderr"], subprocess.PIPE)
         self.assertTrue(kwargs["text"])
 
     def test_printed_png_is_320x240_1bit(self):
@@ -423,6 +424,29 @@ class LabelAgentPrintTests(unittest.TestCase):
         self.assertEqual(payload["status"], "error")
         self.assertEqual(payload["error"], agent.ERR_PRINT)
         self.assertNotIn("printer offline", payload["error"])
+
+    def test_driver_failure_logs_stderr_tail_without_token(self):
+        # On a driver non-zero exit the agent must emit one log record at ERROR
+        # via the "label_agent" logger that carries the sanitized stderr tail,
+        # and must never leak the bearer token into the log.
+        with mock.patch(
+            "label_agent.subprocess.run",
+            return_value=_FakeCompletedProcess(
+                1, stdout="", stderr="printer offline: usb 0xABC\x1b[31m\n"
+            ),
+        ):
+            with self.assertLogs("label_agent", level="ERROR") as logs:
+                response = self._post({"kind": "spool", "id": 1, "name": "N"})
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.get_json()["error"], agent.ERR_PRINT)
+        self.assertTrue(
+            any("printer offline" in record for record in logs.output),
+            "expected the driver stderr tail in the log records: %r" % (logs.output,),
+        )
+        # Control chars are stripped from the logged tail.
+        self.assertTrue(any("\x1b" not in record for record in logs.output))
+        for record in logs.output:
+            self.assertNotIn("secret-token", record)
 
     def test_timeout_reports_error(self):
         with mock.patch(

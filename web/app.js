@@ -9,6 +9,9 @@ import {
 } from './rack.js';
 import { THEMES, applyTheme, currentTheme } from './themes.js';
 import {
+  BRAND_MAX, OTHER_BRAND, brandOptions, matchBrand, validBrand, loadLastBrand, saveLastBrand, paletteColorName,
+} from './brand.js';
+import {
   SYSTEM_ACTIONS, HEALTH_INTERVAL_MS, confirmGate, healthWatch,
 } from './system.js';
 
@@ -992,7 +995,7 @@ function spoolSummary(spool, extra) {
     swatch(spool.color),
     h('div', { class: 'summary-text' },
       h('div', { class: 'summary-title', text: spoolTitle(spool) }),
-      h('div', { class: 'summary-sub', text: [str(spool.material), placementText(placement(spool))].filter(Boolean).join(' · ') })),
+      h('div', { class: 'summary-sub', text: [validBrand(spool.brand), str(spool.material), placementText(placement(spool))].filter(Boolean).join(' · ') })),
     extra || null);
 }
 
@@ -1462,11 +1465,12 @@ function openLocationSheet(locationId) {
 /* ------------------------------------------------------------------ */
 
 const PRESETS = [
-  { label: 'PLA Basic', material: 'PLA', color: '#1f1f1f', colorName: 'Black', grams: 1000 },
-  { label: 'PLA Basic', material: 'PLA', color: '#f2f2ee', colorName: 'White', grams: 1000 },
-  { label: 'PLA Matte', material: 'PLA', color: '#8a8d91', colorName: 'Grey', grams: 1000 },
-  { label: 'PETG HF', material: 'PETG', color: '#1f1f1f', colorName: 'Black', grams: 1000 },
-  { label: 'PETG HF', material: 'PETG', color: '#e9dcc0', colorName: 'Natural', grams: 1000 },
+  // PLA Basic / PLA Matte / PETG HF are Bambu Lab product lines; ABS and ASA are generic.
+  { label: 'PLA Basic', brand: 'Bambu Lab', material: 'PLA', color: '#1f1f1f', colorName: 'Black', grams: 1000 },
+  { label: 'PLA Basic', brand: 'Bambu Lab', material: 'PLA', color: '#f2f2ee', colorName: 'White', grams: 1000 },
+  { label: 'PLA Matte', brand: 'Bambu Lab', material: 'PLA', color: '#8a8d91', colorName: 'Grey', grams: 1000 },
+  { label: 'PETG HF', brand: 'Bambu Lab', material: 'PETG', color: '#1f1f1f', colorName: 'Black', grams: 1000 },
+  { label: 'PETG HF', brand: 'Bambu Lab', material: 'PETG', color: '#e9dcc0', colorName: 'Natural', grams: 1000 },
   { label: 'ABS', material: 'ABS', color: '#f2f2ee', colorName: 'White', grams: 1000 },
   { label: 'ASA', material: 'ASA', color: '#1f1f1f', colorName: 'Black', grams: 1000 },
 ];
@@ -1493,8 +1497,11 @@ function openWizard() {
     name: '',
     nameEdited: false,
     grams: 1000,
+    brand: '', // chosen brand chip ('' = none)
+    brandOther: false, // "Other" chip active: brandText is the brand
+    brandText: '',
     errors: {},
-    created: null, // { id, name, material, color }
+    created: null, // { id, name, material, color, brand }
     creating: false,
     createError: null,
     createLocked: false, // outcome unknown: never resend from this wizard
@@ -1504,10 +1511,25 @@ function openWizard() {
     placedAt: '',
   };
 
+  const brandChoices = () => [...brandOptions(state.data?.spools, { extra: [loadLastBrand()] }), OTHER_BRAND];
+  const currentBrand = () => validBrand(w.brandOther ? w.brandText : w.brand);
+  /** Preselect `brand`: its chip when listed, else "Other" with the text filled in. */
+  function selectBrand(brand) {
+    const b = validBrand(brand);
+    const hit = matchBrand(brandChoices(), b);
+    Object.assign(w, hit ? { brand: hit, brandOther: false, brandText: '' } : { brand: '', brandOther: !!b, brandText: b });
+  }
+  selectBrand(loadLastBrand());
+
   const autoName = () => `${w.presetLabel && w.material === PRESETS[w.presetIndex]?.material ? w.presetLabel : w.material} ${w.colorName}`.trim();
   const refreshName = () => { if (!w.nameEdited) w.name = autoName(); };
 
   const getSpool = () => find.spool(w.created?.id) || w.created;
+  /** Summary spool with the brand the wizard sent, until the inventory reports one. */
+  const summarySpool = () => {
+    const s = getSpool();
+    return s && !validBrand(s.brand) && w.created?.brand ? { ...s, brand: w.created.brand } : s;
+  };
   const dest = destinationPicker({
     getSpool,
     onDone: (desc) => {
@@ -1531,6 +1553,7 @@ function openWizard() {
       const p = PRESETS[index];
       Object.assign(w, { presetIndex: index, presetLabel: p.label, material: p.material, color: p.color, colorName: p.colorName, grams: p.grams });
     }
+    selectBrand((index != null && PRESETS[index].brand) || loadLastBrand());
     w.nameEdited = false;
     refreshName();
     go(1);
@@ -1544,6 +1567,11 @@ function openWizard() {
     const g = Number(w.grams);
     if (!Number.isFinite(g) || !Number.isInteger(g) || g < 1 || g > 5000) errors.grams = 'Enter a whole number of grams between 1 and 5000.';
     if (!cssColor(w.color)) errors.color = 'Pick a colour.';
+    if (w.brandOther) {
+      const raw = w.brandText.trim();
+      if (raw.length > BRAND_MAX) errors.brand = `Keep the brand to ${BRAND_MAX} characters or fewer.`;
+      else if (raw && !validBrand(raw)) errors.brand = 'Type the brand name.';
+    }
     w.errors = errors;
     return !Object.keys(errors).length;
   }
@@ -1558,6 +1586,10 @@ function openWizard() {
     w.createError = null;
     renderSheet();
     const payload = { name: w.name.trim(), material: w.material, color: cssColor(w.color), weight: Number(w.grams) };
+    const brand = currentBrand();
+    if (brand) payload.brand = brand;
+    const colorName = paletteColorName(COLORS, w.colorName, w.color);
+    if (colorName) payload.colorName = colorName;
     // one key per attempt, made before the request so a transport resend reuses it
     const idempotencyKey = newRequestKey();
     try {
@@ -1565,7 +1597,8 @@ function openWizard() {
       if (!res || typeof res !== 'object' || res.id == null || res.id === '') {
         throw new ApiError('The server did not confirm the new spool', 0, { ambiguous: true });
       }
-      w.created = { id: res.id, name: payload.name, material: payload.material, color: payload.color };
+      w.created = { id: res.id, name: payload.name, material: payload.material, color: payload.color, brand: payload.brand };
+      saveLastBrand(payload.brand);
       w.creating = false;
       refreshSoon();
       go(2);
@@ -1605,11 +1638,14 @@ function openWizard() {
   function reset() {
     Object.assign(w, {
       step: 0, presetIndex: null, presetLabel: '', material: 'PLA', color: '#1f1f1f', colorName: 'Black',
-      name: '', nameEdited: false, grams: 1000, errors: {}, created: null, creating: false, createError: null, createLocked: false,
+      name: '', nameEdited: false, grams: 1000, brand: '', brandOther: false, brandText: '', errors: {}, created: null, creating: false, createError: null, createLocked: false,
       label: 'idle', labelError: '', labelUncertain: false, placedAt: '',
     });
+    selectBrand(loadLastBrand());
     go(0);
   }
+
+  const footSummary = () => [currentBrand(), w.material, w.colorName, `${w.grams || '?'} g`].filter(Boolean).join(' · ');
 
   /* ---- step bodies ---- */
 
@@ -1688,7 +1724,53 @@ function openWizard() {
       renderSheet();
     };
 
+    // Brand: tap a chip to choose it, tap it again for no brand; "Other" opens a text field.
+    const setBrand = (b) => {
+      if (b === OTHER_BRAND) {
+        w.brandOther = !w.brandOther;
+        w.brand = '';
+      } else {
+        w.brand = w.brand === b && !w.brandOther ? '' : b;
+        w.brandOther = false;
+      }
+      delete w.errors.brand;
+      renderSheet();
+      if (w.brandOther) sheetBody.querySelector('[data-key="wiz-brand"]')?.focus({ preventScroll: true });
+    };
+    const brandInput = w.brandOther ? h('input', {
+      type: 'text', value: w.brandText, maxlength: BRAND_MAX, autocomplete: 'off', spellcheck: 'false', id: 'wiz-brand',
+      class: 'brand-input', placeholder: 'Type the brand', 'aria-label': 'Brand name',
+      'data-key': 'wiz-brand', 'aria-invalid': w.errors.brand ? 'true' : null, 'aria-describedby': w.errors.brand ? 'wiz-brand-err' : null,
+      disabled: locked,
+    }) : null;
+    if (brandInput) {
+      brandInput.addEventListener('input', () => {
+        w.brandText = brandInput.value;
+        const note = sheetFoot.querySelector('[data-role="wiz-summary"]');
+        if (note) note.textContent = footSummary();
+      });
+      brandInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          create();
+        }
+      });
+    }
+    const brandSection = h('div', { class: 'section brand-section' },
+      h('h3', { class: 'label section-title', id: 'brand-h', text: 'Brand · optional' }),
+      h('div', { class: 'chips brand-chips', role: 'group', 'aria-labelledby': 'brand-h' },
+        brandChoices().map((b) => {
+          const pressed = b === OTHER_BRAND ? w.brandOther : !w.brandOther && w.brand === b;
+          return h('button', {
+            type: 'button', class: `chip-btn brand-chip${b === OTHER_BRAND ? ' is-other' : ''}`, 'aria-pressed': pressed ? 'true' : 'false',
+            'data-key': `brand::${b}`, disabled: locked, text: b, onclick: () => setBrand(b),
+          });
+        }),
+        brandInput),
+      w.errors.brand ? h('span', { class: 'field-error', id: 'wiz-brand-err', role: 'alert', text: w.errors.brand }) : null);
+
     return h('div', { class: 'form-grid' },
+      brandSection,
       h('div', {},
         h('div', { class: 'section' },
           h('h3', { class: 'label section-title', id: 'mat-h', text: 'Material' }),
@@ -1731,7 +1813,6 @@ function openWizard() {
   }
 
   function labelBody() {
-    const spool = getSpool();
     let block;
     if (w.label === 'printing' || w.label === 'idle') {
       block = h('div', { class: 'status-block', role: 'status' },
@@ -1750,13 +1831,12 @@ function openWizard() {
             ? `${w.labelError}. The label may still have printed. The spool is saved — retry only if nothing came out, or skip and reprint later from Inventory.`
             : `${w.labelError}. The spool is saved — retry, or skip and reprint later from Inventory.` })));
     }
-    return [spoolSummary(spool), block];
+    return [spoolSummary(summarySpool()), block];
   }
 
   function doneBody() {
-    const spool = getSpool();
     return [
-      spoolSummary(spool),
+      spoolSummary(summarySpool()),
       h('div', { class: 'status-block is-ok', role: 'status' },
         h('span', { class: 'status-icon', 'aria-hidden': 'true', text: '✓' }),
         h('div', { class: 'status-text' },
@@ -1779,7 +1859,7 @@ function openWizard() {
       if (w.step === 0) return presetBody();
       if (w.step === 1) return detailsBody();
       if (w.step === 2) return labelBody();
-      if (w.step === 3) return [spoolSummary(getSpool()), h('div', { style: 'height:12px' }), dest.body()];
+      if (w.step === 3) return [spoolSummary(summarySpool()), h('div', { style: 'height:12px' }), dest.body()];
       return doneBody();
     },
     foot() {
@@ -1802,7 +1882,7 @@ function openWizard() {
         });
         return [h('button', { type: 'button', class: 'btn btn-ghost', text: 'Back', disabled: w.creating, onclick: () => go(0) }),
           h('span', { class: 'spacer' }),
-          h('span', { class: 'foot-note', text: `${w.material} · ${w.colorName} · ${w.grams || '?'} g` }),
+          h('span', { class: 'foot-note', 'data-role': 'wiz-summary', text: footSummary() }),
           btn];
       }
       if (w.step === 2) {
